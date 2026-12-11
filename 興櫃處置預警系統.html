@@ -280,7 +280,15 @@ document.getElementById('sRisk0').textContent = DATA.risk0;
 document.getElementById('sRisk1').textContent = DATA.risk1;
 document.getElementById('sRisk2').textContent = DATA.risk2;
 document.getElementById('sTotal').textContent = DATA.total_stocks;
-document.getElementById('sDisp').textContent = DATA.recent_disposals.length;
+// recent_disposals 是自 4 月起累積的全部處置紀錄, 不是 30 天內的; 卡片只算資料日往前 30 天內的
+{
+  const toDate = s => { const m = /^(\d{4})\/(\d{1,2})\/(\d{1,2})/.exec(s || ''); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
+  const asOf = toDate(DATA.date) || new Date();
+  const from = new Date(asOf); from.setDate(from.getDate() - 30);
+  const n30 = DATA.recent_disposals.filter(d => { const t = toDate(d.date); return t && t > from && t <= asOf; }).length;
+  document.getElementById('sDisp').textContent = n30;
+  document.getElementById('sDisp').title = '累計處置紀錄 ' + DATA.recent_disposals.length + ' 筆';
+}
 
 // Recent disposals
 let dhtml = '<div style="margin-bottom:8px;font-size:14px;font-weight:700;color:#f85149">近期處置紀錄</div><div class="recent-disp">';
