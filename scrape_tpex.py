@@ -5,7 +5,7 @@
 """
 import json, re, os
 from datetime import datetime, timedelta
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HTML_FILE = os.path.join(SCRIPT_DIR, '興櫃處置預警系統.html')
@@ -16,6 +16,50 @@ def roc(dt):
 
 def west(dt):
     return f"{dt.year}/{dt.month:02d}/{dt.day:02d}"
+
+def _is_query_resp(r):
+    # 櫃買查詢表格用 $.post 打 /bulletin/attentionEsb、/bulletin/disposalEsb
+    return "/bulletin/" in r.url and r.request.method == "POST"
+
+def open_query_page(page, url, tries=3, wait_s=30):
+    """開櫃買查詢頁。2026-12-11 改:原本 wait_until="networkidle"+30 秒,櫃買頁有長連線,
+    networkidle 常等不到 → 12/05、12/09 整次更新逾時失敗。改成等 DOM 載完,
+    並等頁面自己載入時送出的那次預設查詢回來(不等的話,它可能晚於我們的查詢回來,把表格蓋成預設資料)。
+    逾時 60 秒,失敗等 30 秒重試,最多 3 次。"""
+    for i in range(1, tries + 1):
+        try:
+            navigated = False
+            try:
+                with page.expect_response(_is_query_resp, timeout=45000):
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    navigated = True
+            except PWTimeout:
+                if not navigated:
+                    raise
+                print("  (頁面沒有送出預設查詢,直接繼續)")
+            page.wait_for_selector('input[name="startDate"]', state="attached", timeout=30000)
+            page.wait_for_function("() => typeof window.jQuery === 'function'", timeout=30000)
+            page.wait_for_timeout(1000)
+            return
+        except Exception as e:
+            print(f"  開頁失敗 第 {i}/{tries} 次: {type(e).__name__}: {str(e)[:160]}")
+            if i == tries:
+                raise
+            page.wait_for_timeout(wait_s * 1000)
+
+def click_query(page):
+    """按「查詢」並等這次查詢的回應回來(取代原本固定等 4 秒,慢的時候會讀到上一次的表格)"""
+    with page.expect_response(_is_query_resp, timeout=60000):
+        page.click('button:has-text("查詢")')
+    page.wait_for_timeout(1000)   # 回應到了,留一點時間給頁面畫表格
+
+def roc_year(date_str, default):
+    """'115/12/10' 或 '2026/12/10' → 西元年;解析不了就用 default"""
+    m = re.match(r'\s*(\d{2,4})/\d{1,2}/\d{1,2}', date_str or '')
+    if not m:
+        return default
+    y = int(m.group(1))
+    return y + 1911 if y < 1911 else y
 
 def set_dates_and_query(page, start_dt, end_dt):
     """設定日期並查詢，回傳表格資料"""
@@ -28,8 +72,7 @@ def set_dates_and_query(page, start_dt, end_dt):
         s.value = '{roc(start_dt)}'; e.value = '{roc(end_dt)}';
         document.querySelectorAll('form')[2].querySelectorAll('input[name="type"]').forEach(r => {{ if (r.value === 'all') r.checked = true; }});
     }}''')
-    page.click('button:has-text("查詢")')
-    page.wait_for_timeout(4000)
+    click_query(page)
 
     return page.evaluate(r'''() => {
         const table = document.querySelector('table');
@@ -58,8 +101,7 @@ def set_dates_and_query(page, start_dt, end_dt):
 
 def scrape_all(page, url, start_dt, end_dt):
     """分批爬取日期範圍內所有資料"""
-    page.goto(url, wait_until="networkidle", timeout=30000)
-    page.wait_for_timeout(3000)
+    open_query_page(page, url)
 
     all_records = []
     seen = set()
@@ -82,9 +124,7 @@ def scrape_all(page, url, start_dt, end_dt):
 
 def scrape_disposal(page, start_dt, end_dt):
     """爬取處置資料"""
-    page.goto("https://www.tpex.org.tw/zh-tw/announce/market/esb-disposal.html",
-              wait_until="networkidle", timeout=30000)
-    page.wait_for_timeout(3000)
+    open_query_page(page, "https://www.tpex.org.tw/zh-tw/announce/market/esb-disposal.html")
 
     page.evaluate(f'''() => {{
         const s = document.querySelector('input[name="startDate"]');
@@ -95,8 +135,7 @@ def scrape_disposal(page, start_dt, end_dt):
         s.value = '{roc(start_dt)}'; e.value = '{roc(end_dt)}';
         document.querySelectorAll('form')[2].querySelectorAll('input[name="type"]').forEach(r => {{ if (r.value === 'all') r.checked = true; }});
     }}''')
-    page.click('button:has-text("查詢")')
-    page.wait_for_timeout(4000)
+    click_query(page)
 
     return page.evaluate(r'''() => {
         const table = document.querySelector('table');
@@ -137,9 +176,11 @@ def merge_into_html(attn, disp):
     new_tl = 0
     new_stocks = 0
     added_codes = set()
+    this_year = datetime.now().year
     for rec in attn:
         code_dot = rec['code'] + '.0'
         mmdd = rec['date'][-5:]
+        yr = roc_year(rec['date'], this_year)
         has_23 = any(c in rec['clauses'] for c in ['2', '3'])
         has_234 = any(c in rec['clauses'] for c in ['2', '3', '4'])
         tl_entry = {'d': mmdd, 'c': rec['clauses'], 'a': has_23, 'b': has_234}
@@ -150,7 +191,7 @@ def merge_into_html(attn, disp):
                 stock['tl'].append(tl_entry)
                 stock['tl'].sort(key=lambda x: x['d'])
                 stock['n30'] = len(stock['tl'])
-                stock['latest'] = f"2026/{mmdd}"
+                stock['latest'] = f"{yr}/{mmdd}"
                 stock['conds'] = rec['clauses']
                 stock['price'] = rec['price']
                 new_tl += 1
@@ -158,7 +199,7 @@ def merge_into_html(attn, disp):
             data['stocks'].append({
                 'code': code_dot, 'name': rec['name'],
                 'ind': ind_map.get(rec['code'], '未分類'),
-                'price': rec['price'], 'latest': f"2026/{mmdd}",
+                'price': rec['price'], 'latest': f"{yr}/{mmdd}",
                 'conds': rec['clauses'], 'rA': 0, 'rB': 0, 'rem': 3,
                 'tl': [tl_entry], 'n30': 1, 'disp': False
             })
@@ -168,7 +209,7 @@ def merge_into_html(attn, disp):
     # 合併處置紀錄
     for rec in disp:
         code_dot = rec['code'] + '.0'
-        d = f"2026/{rec['date'][-5:]}"
+        d = f"{roc_year(rec['date'], this_year)}/{rec['date'][-5:]}"
         if not any(x['code'] == code_dot and x['date'] == d for x in data['recent_disposals']):
             data['recent_disposals'].append({
                 'code': code_dot, 'name': rec['name'],
@@ -202,8 +243,13 @@ def main():
         print(f"  共 {len(attn)} 筆注意紀錄")
 
         print("爬取處置股票...")
-        disp = scrape_disposal(page, start, today)
-        print(f"  共 {len(disp)} 筆處置紀錄")
+        try:
+            disp = scrape_disposal(page, start, today)
+            print(f"  共 {len(disp)} 筆處置紀錄")
+        except Exception as e:
+            # 注意股已經抓到了,不要因為處置頁失敗整份丟掉(merge 只新增不刪);在 Actions 頁留黃色警告
+            disp = []
+            print(f"::warning::處置頁抓取失敗,本次只更新注意股: {type(e).__name__}: {str(e)[:160]}")
 
         browser.close()
 
