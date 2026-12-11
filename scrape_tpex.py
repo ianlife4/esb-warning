@@ -157,6 +157,34 @@ def scrape_disposal(page, start_dt, end_dt):
         return data;
     }''')
 
+def normalize_tl(data):
+    """時間軸日期統一成 YYYY/MM/DD（2026-12 以前存的是 MM/DD，跨年後排序和視窗會錯）。
+    舊的 MM/DD 以資料日期 data['date'] 推年份：不晚於資料日期的月日算同一年，否則算前一年。
+    可以重複跑；最新注意日 latest 和觸發條款 conds 順便校正成時間軸裡最晚那一天。"""
+    try:
+        asof = datetime.strptime(data.get('date') or '', '%Y/%m/%d')
+    except ValueError:
+        asof = datetime.now()
+    asof_md = asof.strftime('%m/%d')
+    fixed = 0
+    for s in data['stocks']:
+        for t in s['tl']:
+            d = t['d']
+            if len(d) == 5:
+                t['d'] = f"{asof.year if d <= asof_md else asof.year - 1}/{d}"
+                fixed += 1
+        # 同一天只留一筆（舊資料理論上沒有重複，保險）
+        seen, tl = set(), []
+        for t in sorted(s['tl'], key=lambda x: x['d']):
+            if t['d'] not in seen:
+                seen.add(t['d']); tl.append(t)
+        s['tl'] = tl
+        s['n30'] = len(tl)
+        if tl and tl[-1]['d'] >= s.get('latest', ''):
+            s['latest'] = tl[-1]['d']
+            s['conds'] = tl[-1]['c']
+    return fixed
+
 def merge_into_html(attn, disp):
     """合併資料進 HTML"""
     with open(HTML_FILE, 'r', encoding='utf-8') as f:
@@ -172,6 +200,10 @@ def merge_into_html(attn, disp):
         with open(IND_FILE, encoding='utf-8') as f:
             ind_map = json.load(f)
 
+    migrated = normalize_tl(data)
+    if migrated:
+        print(f"  時間軸日期補上年份 {migrated} 筆")
+
     # 合併注意紀錄
     new_tl = 0
     new_stocks = 0
@@ -183,23 +215,25 @@ def merge_into_html(attn, disp):
         yr = roc_year(rec['date'], this_year)
         has_23 = any(c in rec['clauses'] for c in ['2', '3'])
         has_234 = any(c in rec['clauses'] for c in ['2', '3', '4'])
-        tl_entry = {'d': mmdd, 'c': rec['clauses'], 'a': has_23, 'b': has_234}
+        full = f"{yr}/{mmdd}"
+        tl_entry = {'d': full, 'c': rec['clauses'], 'a': has_23, 'b': has_234}
 
         stock = next((s for s in data['stocks'] if s['code'] == code_dot), None)
         if stock:
-            if not any(t['d'] == mmdd for t in stock['tl']):
+            if not any(t['d'] == full for t in stock['tl']):
                 stock['tl'].append(tl_entry)
                 stock['tl'].sort(key=lambda x: x['d'])
                 stock['n30'] = len(stock['tl'])
-                stock['latest'] = f"{yr}/{mmdd}"
-                stock['conds'] = rec['clauses']
-                stock['price'] = rec['price']
+                if full >= stock.get('latest', ''):   # 查詢結果不一定照日期排，舊的那筆不能蓋掉最新狀態
+                    stock['latest'] = full
+                    stock['conds'] = rec['clauses']
+                    stock['price'] = rec['price']
                 new_tl += 1
         elif code_dot not in added_codes:
             data['stocks'].append({
                 'code': code_dot, 'name': rec['name'],
                 'ind': ind_map.get(rec['code'], '未分類'),
-                'price': rec['price'], 'latest': f"{yr}/{mmdd}",
+                'price': rec['price'], 'latest': full,
                 'conds': rec['clauses'], 'rA': 0, 'rB': 0, 'rem': 3,
                 'tl': [tl_entry], 'n30': 1, 'disp': False
             })
