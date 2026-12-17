@@ -77,6 +77,23 @@ jobs:
         with:
           path: '.'
 
+      # 2026-12-17: "No artifacts named github-pages were found" is a transient GitHub-side lookup delay
+      # (same as tw-revenue-tracker) -> wait 60s and deploy once more. If the retry also fails the run fails,
+      # and aurora-cron's 60-minute check pushes the TG alert.
       - name: Deploy to Pages
-        id: deployment
+        id: deploy1
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+
+      - name: Wait before deploy retry
+        if: steps.deploy1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy to Pages (retry)
+        id: deploy2
+        if: steps.deploy1.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
+      - name: Deployment URL
+        id: deployment
+        run: echo "page_url=${{ steps.deploy1.outputs.page_url || steps.deploy2.outputs.page_url }}" >> "$GITHUB_OUTPUT"
