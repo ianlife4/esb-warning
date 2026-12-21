@@ -99,6 +99,19 @@ def set_dates_and_query(page, start_dt, end_dt):
         return data;
     }''')
 
+def query_with_retry(page, url, start_dt, end_dt, tries=3, wait_s=30):
+    """查詢一段日期,逾時就等 30 秒、重開頁面再查,最多 3 次。
+    2026-12-21:#189 開頁時預設查詢沒回、接著按查詢也 60 秒沒回應 → 整班失敗(12/11 只有開頁有重試)。"""
+    for i in range(1, tries + 1):
+        try:
+            return set_dates_and_query(page, start_dt, end_dt)
+        except PWTimeout as e:
+            print(f"  查詢逾時 {roc(start_dt)}~{roc(end_dt)} 第 {i}/{tries} 次: {str(e)[:120]}")
+            if i == tries:
+                raise
+            page.wait_for_timeout(wait_s * 1000)
+            open_query_page(page, url)
+
 def scrape_all(page, url, start_dt, end_dt):
     """分批爬取日期範圍內所有資料"""
     open_query_page(page, url)
@@ -108,7 +121,7 @@ def scrape_all(page, url, start_dt, end_dt):
     d = start_dt
     while d <= end_dt:
         d_end = min(d + timedelta(days=1), end_dt)
-        batch = set_dates_and_query(page, d, d_end)
+        batch = query_with_retry(page, url, d, d_end)
         for r in batch:
             key = f"{r['code']}_{r['date']}"
             if key not in seen:
@@ -122,8 +135,18 @@ def scrape_all(page, url, start_dt, end_dt):
 
     return all_records
 
-def scrape_disposal(page, start_dt, end_dt):
-    """爬取處置資料"""
+def scrape_disposal(page, start_dt, end_dt, tries=3, wait_s=30):
+    """爬取處置資料;逾時等 30 秒重開頁面再查,最多 3 次"""
+    for i in range(1, tries + 1):
+        try:
+            return _scrape_disposal_once(page, start_dt, end_dt)
+        except PWTimeout as e:
+            print(f"  處置查詢逾時 第 {i}/{tries} 次: {str(e)[:120]}")
+            if i == tries:
+                raise
+            page.wait_for_timeout(wait_s * 1000)
+
+def _scrape_disposal_once(page, start_dt, end_dt):
     open_query_page(page, "https://www.tpex.org.tw/zh-tw/announce/market/esb-disposal.html")
 
     page.evaluate(f'''() => {{
