@@ -61,6 +61,20 @@ def roc_year(date_str, default):
     y = int(m.group(1))
     return y + 1911 if y < 1911 else y
 
+def norm_period(s):
+    """櫃買處置期間 '115/12/24~115/12/30'（或西元、或中間有空白/「至」）→ 民國 'YYY/MM/DD~YYY/MM/DD'。
+    抓不到兩個日期就回 None（頁面會改用推算）。"""
+    ds = re.findall(r'(\d{2,4})/(\d{1,2})/(\d{1,2})', s or '')
+    if len(ds) != 2:
+        return None
+    out = []
+    for y, m, d in ds:
+        y = int(y)
+        if y >= 1911:
+            y -= 1911
+        out.append(f"{y}/{int(m):02d}/{int(d):02d}")
+    return '~'.join(out)
+
 def set_dates_and_query(page, start_dt, end_dt):
     """設定日期並查詢，回傳表格資料"""
     page.evaluate(f'''() => {{
@@ -264,14 +278,24 @@ def merge_into_html(attn, disp):
             new_stocks += 1
 
     # 合併處置紀錄
+    # 2026-12-23: 櫃買公告的處置期間 period 一起存（以前丟掉，頁面只用「週末以外 5 天」推算，沒扣國定假日/颱風假）。
+    # 頁面優先用 period，沒有才推算。已存在但沒有 period 的舊紀錄，這次查到就補上。
+    new_period = 0
     for rec in disp:
         code_dot = rec['code'] + '.0'
         d = f"{roc_year(rec['date'], this_year)}/{rec['date'][-5:]}"
-        if not any(x['code'] == code_dot and x['date'] == d for x in data['recent_disposals']):
-            data['recent_disposals'].append({
-                'code': code_dot, 'name': rec['name'],
-                'date': d, 'reason': rec['reason']
-            })
+        period = norm_period(rec.get('period'))
+        old = next((x for x in data['recent_disposals'] if x['code'] == code_dot and x['date'] == d), None)
+        if old is None:
+            item = {'code': code_dot, 'name': rec['name'], 'date': d, 'reason': rec['reason']}
+            if period:
+                item['period'] = period
+            data['recent_disposals'].append(item)
+        elif period and old.get('period') != period:
+            old['period'] = period
+            new_period += 1
+    if new_period:
+        print(f"  處置期間補上/更新 {new_period} 筆")
 
     data['date'] = datetime.now().strftime('%Y/%m/%d')
     data['total_stocks'] = len(data['stocks'])
