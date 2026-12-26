@@ -81,20 +81,22 @@ body{font-family:'Segoe UI','Microsoft JhengHei',sans-serif;background:#0d1117;c
 </head>
 <body>
 <div class="header">
-  <div style="display:flex;justify-content:space-between;align-items:center;max-width:1400px;margin:0 auto">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;max-width:1400px;margin:0 auto">
     <div>
       <h1>興櫃處置預警系統</h1>
       <p>依據「興櫃股票公布或通知注意交易資訊暨處置作業要點」第四條建立 | 資料更新：<span id="updateDate"></span></p>
     </div>
-    <div style="display:flex;gap:10px;align-items:center">
-      <button id="fetchPriceBtn" onclick="fetchAllPrices()" style="padding:8px 18px;border-radius:8px;border:1px solid #58a6ff;background:#58a6ff22;color:#58a6ff;cursor:pointer;font-size:13px;font-weight:700;transition:all 0.2s">即時更新股價</button>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button id="fetchPriceBtn" onclick="fetchAllPrices()" title="價格是最近一個交易日的加權平均成交價，不是盤中即時價" style="padding:8px 18px;border-radius:8px;border:1px solid #58a6ff;background:#58a6ff22;color:#58a6ff;cursor:pointer;font-size:13px;font-weight:700;transition:all 0.2s">更新到最近均價</button>
       <span id="priceStatus" style="font-size:12px;color:#8b949e"></span>
-      <span class="accuracy-badge">歷史驗證召回率 100%</span>
+      <span class="accuracy-badge" id="accBadge" title="">歷史驗證計算中…</span>
     </div>
   </div>
 </div>
 
 <div class="container">
+  <!-- 2026-12-26 ESB-3：今天要注意的一句話放最上面，不用捲動 -->
+  <div id="esbHeadline" style="background:#161b22;border:1px solid #d29922;border-left:4px solid #d29922;border-radius:10px;padding:14px 18px;margin-bottom:18px;font-size:15px;line-height:1.7;color:#e6edf3"></div>
   <div class="stats-row">
     <div class="stat" style="border-top:3px solid #f85149"><div class="num red" id="sRisk0">-</div><div class="label">已達處置標準</div></div>
     <div class="stat" style="border-top:3px solid #d29922"><div class="num orange" id="sRisk1">-</div><div class="label">差1次處置</div></div>
@@ -103,14 +105,15 @@ body{font-family:'Segoe UI','Microsoft JhengHei',sans-serif;background:#0d1117;c
     <div class="stat" style="border-top:3px solid #3fb950"><div class="num green" id="sDisp">-</div><div class="label">近30天處置事件</div></div>
   </div>
 
-  <div class="info-box">
-    <h3>處置規則說明（興櫃專用）</h3>
-    <p>
+  <details class="info-box">
+    <summary style="cursor:pointer;color:#a78bfa;font-size:15px;font-weight:700">處置規則說明（興櫃專用，點開看）</summary>
+    <p style="margin-top:10px">
       <span class="tag-a">規則A</span>：<span class="highlight">連續3個營業日</span>被公告注意（僅計<span class="highlight">第二款</span>+<span class="highlight">第三款</span>）→ 處置<br>
       <span class="tag-b">規則B</span>：<span class="highlight">最近6個營業日內有4個營業日</span>被公告注意（計<span class="highlight">第二款</span>~<span class="highlight">第四款</span>）→ 處置<br>
-      <span style="color:#3fb950;font-weight:700">第一款（振幅）永遠不計入處置累計</span>，只有第二~四款才會推進處置進度。
+      <span style="color:#3fb950;font-weight:700">第一款（振幅）永遠不計入處置累計</span>，只有第二~四款才會推進處置進度。<br>
+      營業日依證交所開休市表（含國定假日），不是只看「有股票被注意的日子」；規則B的 6 個營業日從資料日往回數。
     </p>
-  </div>
+  </details>
 
   <div id="recentDisp"></div>
 
@@ -228,66 +231,89 @@ const DATA_YEAR = +(DATA.date || '').slice(0, 4) || new Date().getFullYear();
 // 畫面上顯示：今年只顯示月日，其他年份顯示完整日期
 function shortD(d) { return d.length === 10 && +d.slice(0, 4) === DATA_YEAR ? d.slice(5) : d; }
 
-// === 修正 rA/rB：從 timeline 重新計算真正的連續營業日 ===
-// 1. 先建立所有已知營業日集合（從所有股票的 timeline 收集）
-const allBizDates = new Set();
-DATA.stocks.forEach(s => {
-  s.tl.forEach(t => allBizDates.add(t.d)); // "YYYY/MM/DD" 格式，字串排序 = 日期排序
-});
-const sortedBizDates = [...allBizDates].sort();
-
-// 2. 判斷兩個日期是否為「相鄰營業日」（中間沒有其他已知營業日）
-function areConsecutiveBizDays(d1, d2) {
-  const idx1 = sortedBizDates.indexOf(d1);
-  const idx2 = sortedBizDates.indexOf(d2);
-  return idx1 >= 0 && idx2 >= 0 && idx2 === idx1 + 1;
+// === 2026-12-26 ESB-2：營業日改用開休市表（MARKET_HOLIDAYS / isBizDay / nextBizDay） ===
+// 以前把「所有股票 timeline 出現過的日期」當營業日曆，沒有任何股票被注意的交易日就被當成不存在
+// （2026-03-09 起少了 22 個交易日；例：昱鐳應材 7932 的 10/30、11/04、11/05 被算成連續 3 天）。
+// 現在：相鄰 = nextBizDay(d1) 等於 d2；規則A 是「到資料日為止」的連續天數；規則B 的 6 個營業日從資料日往回數。
+// 處置後不重新起算：櫃買要點第四條（113-09-13 版）沒有重新起算的條文，照字面不改（ESB-1）。
+// ESB-CORE-START
+function ymd(d) { return d.getFullYear() + '/' + String(d.getMonth()+1).padStart(2,'0') + '/' + String(d.getDate()).padStart(2,'0'); }
+function parseYmd(s) { const m = /^(\d{4})\/(\d{1,2})\/(\d{1,2})/.exec(s || ''); return m ? new Date(+m[1], +m[2]-1, +m[3]) : null; }
+function prevBizDay(d) { const p = new Date(d); p.setDate(p.getDate() - 1); while (!isBizDay(p)) p.setDate(p.getDate() - 1); return p; }
+const _bizCache = { next: new Map(), prev: new Map() };
+function nextBizYmd(s) { let v = _bizCache.next.get(s); if (!v) { v = ymd(nextBizDay(parseYmd(s))); _bizCache.next.set(s, v); } return v; }
+function prevBizYmd(s) { let v = _bizCache.prev.get(s); if (!v) { v = ymd(prevBizDay(parseYmd(s))); _bizCache.prev.set(s, v); } return v; }
+function areConsecutiveBizDays(d1, d2) { return nextBizYmd(d1) === d2; }
+// 資料日：DATA.date 是爬蟲執行日，碰到休市日（例如 12/25）往前找最近一個營業日
+function bizAnchor(s) { const d = parseYmd(s) || new Date(); d.setHours(0,0,0,0); while (!isBizDay(d)) d.setDate(d.getDate() - 1); return ymd(d); }
+function lastBizDays(anchor, n) { const out = [anchor]; while (out.length < n) out.unshift(prevBizYmd(out[0])); return out; }
+// 以 anchor 那天收盤後的狀態算 rA / rB（只看 anchor 以前的注意紀錄）
+function computeRisk(s, anchor) {
+  const aSet = new Set(), bSet = new Set();
+  let lastAtt = '';
+  s.tl.forEach(t => {
+    if (t.d > anchor) return;
+    if (t.a) aSet.add(t.d);
+    if (t.b) bSet.add(t.d);
+    if ((t.a || t.b) && t.d > lastAtt) lastAtt = t.d;
+  });
+  const aDays = [];
+  for (let cur = anchor; aSet.has(cur); cur = prevBizYmd(cur)) aDays.unshift(cur);
+  const bDays = lastBizDays(anchor, 6).filter(d => bSet.has(d));
+  const rA = aDays.length, rB = bDays.length;
+  // 明天的 6 日視窗會把今天往回第 6 個營業日擠出去：remNext = 明天再被注意後還差幾次（0 = 明天被注意就處置）
+  const w5 = new Set(lastBizDays(anchor, 5));
+  const rBn = bDays.filter(d => w5.has(d)).length;
+  const remNext = Math.min(Math.max(0, 2 - rA), Math.max(0, 3 - rBn));
+  return { rA, rB, rBn, remNext, rem: Math.min(Math.max(0, 3 - rA), Math.max(0, 4 - rB)), aDays, bDays, lastAtt };
 }
+// 處置期間迄日（period "115/12/04~115/12/10"；沒有就 null）
+function dispEndDate(d) {
+  const e = ((d && d.period) || '').split('~')[1];
+  const p = e ? e.split('/') : [];
+  return p.length === 3 ? new Date(+p[0] + 1911, +p[1] - 1, +p[2]) : null;
+}
+// ESB-4：「目前還在處置期間」才不預測（以前是「曾經被處置過」就永遠不預測）
+function isDisposingNow(s, asOf) {
+  const t = asOf || todayMidnight();
+  return DATA.recent_disposals.some(d => { if (d.code !== s.code) return false; const e = dispEndDate(d); return e && e >= t; });
+}
+// ESB-5：用資料回測「抓到率／誤報率」。
+// 抓到 = 櫃買公告處置的那一天（或前一個營業日）收盤後，本頁的算法已判定「已達處置標準」。
+// 亮燈 = 一檔股票從未達標變成已達標，到回落前算一次；亮燈期間（含結束後一個營業日）都沒有處置公告就算誤報。
+function esbBacktest() {
+  let from = '';
+  DATA.stocks.forEach(s => s.tl.forEach(t => { if (!from || t.d < from) from = t.d; }));
+  const to = bizAnchor(DATA.date);
+  if (!from || from > to) return null;
+  const dispByKey = new Set(DATA.recent_disposals.map(d => d.code + '|' + d.date));
+  const litOn = new Set(), open = {};
+  let lights = 0, falseLights = 0;
+  for (let d = from; d <= to; d = nextBizYmd(d)) {
+    DATA.stocks.forEach(s => {
+      const lit = computeRisk(s, d).rem === 0;
+      const hasDisp = dispByKey.has(s.code + '|' + d);
+      if (lit) { litOn.add(s.code + '|' + d); if (!open[s.code]) { open[s.code] = { hit: false, grace: 0 }; lights++; } }
+      const ep = open[s.code];
+      if (ep) {
+        if (hasDisp) ep.hit = true;
+        if (!lit) { if (ep.grace++ >= 1 || ep.hit) { if (!ep.hit) falseLights++; delete open[s.code]; } }
+        else ep.grace = 0;
+      }
+    });
+  }
+  Object.values(open).forEach(ep => { if (!ep.hit) lights--; });   // 到資料日還亮著、還沒等到公告的不算進分母
+  const disp = DATA.recent_disposals.filter(d => d.date >= from && d.date <= to);
+  const nCaught = disp.filter(d => litOn.has(d.code + '|' + d.date) || litOn.has(d.code + '|' + prevBizYmd(d.date))).length;
+  return { from, to, lights, falseLights, disposals: disp.length, caught: nCaught };
+}
+// ESB-CORE-END
 
-// 3. 重新計算每檔股票的 rA（連續②③款）和 rB（6日內4日②③④款）
+const DATA_ANCHOR = bizAnchor(DATA.date);
 DATA.stocks.forEach(s => {
-  // 規則A：計算最大連續天數（僅計 a=true 的日期，且日期必須相鄰營業日）
-  let maxConsecA = 0, curConsecA = 0;
-  const aDays = s.tl.filter(t => t.a).map(t => t.d);
-  for (let i = 0; i < aDays.length; i++) {
-    if (i === 0) {
-      curConsecA = 1;
-    } else if (areConsecutiveBizDays(aDays[i-1], aDays[i])) {
-      curConsecA++;
-    } else {
-      curConsecA = 1; // 中斷，歸零重算
-    }
-    maxConsecA = Math.max(maxConsecA, curConsecA);
-  }
-  // 取最近一段連續（從最後一天往回看）
-  let tailConsecA = 0;
-  for (let i = aDays.length - 1; i >= 0; i--) {
-    if (i === aDays.length - 1) {
-      tailConsecA = 1;
-    } else if (areConsecutiveBizDays(aDays[i], aDays[i+1])) {
-      tailConsecA++;
-    } else {
-      break;
-    }
-  }
-  s.rA = tailConsecA; // 使用最近一段連續天數（這才是處置判斷的依據）
-
-  // 規則B：最近6個營業日內有幾個營業日被注意（b=true）
-  const bDays = s.tl.filter(t => t.b).map(t => t.d);
-  if (bDays.length > 0) {
-    const lastBDay = bDays[bDays.length - 1];
-    const lastIdx = sortedBizDates.indexOf(lastBDay);
-    // 往回找6個營業日的範圍
-    const windowStart = Math.max(0, lastIdx - 5);
-    const windowDates = sortedBizDates.slice(windowStart, lastIdx + 1);
-    s.rB = bDays.filter(d => windowDates.includes(d)).length;
-  } else {
-    s.rB = 0;
-  }
-
-  // 重新計算 rem（距離處置的剩餘次數）
-  const remA = Math.max(0, 3 - s.rA);
-  const remB = Math.max(0, 4 - s.rB);
-  s.rem = Math.min(remA, remB);
+  const r = computeRisk(s, DATA_ANCHOR);
+  s.rA = r.rA; s.rB = r.rB; s.rem = r.rem; s.rBn = r.rBn; s.remNext = r.remNext;
+  s._aDays = r.aDays; s._bDays = r.bDays;
 });
 
 // 修正 disp 標籤：根據 recent_disposals 是否有紀錄來判斷
@@ -319,50 +345,96 @@ document.getElementById('sTotal').textContent = DATA.total_stocks;
   document.getElementById('sDisp').title = '累計處置紀錄 ' + DATA.recent_disposals.length + ' 筆';
 }
 
-// Recent disposals
-let dhtml = '<div style="margin-bottom:8px;font-size:14px;font-weight:700;color:#f85149">近期處置紀錄</div><div class="recent-disp">';
-// 資料是累積的（4 月那批倒序、之後依序附加），卡片一律新的在前
-[...DATA.recent_disposals].sort((a, b) => b.date.localeCompare(a.date)).forEach(d => {
-  dhtml += `<div class="disp-card"><span class="d-name">${d.code.replace('.0','')} ${d.name}</span> <span class="d-date">${d.date}</span><br><span class="d-reason">${d.reason}</span></div>`;
-});
-dhtml += '</div>';
-document.getElementById('recentDisp').innerHTML = dhtml;
+// Recent disposals（2026-12-26 ESB-3：預設只露最近 5 筆，其餘收合）
+function renderRecentDisp() {
+  const card = d => `<div class="disp-card"><span class="d-name">${d.code.replace('.0','')} ${d.name}</span> <span class="d-date">${d.date}</span><br><span class="d-reason">${d.reason}</span></div>`;
+  // 資料是累積的（4 月那批倒序、之後依序附加），卡片一律新的在前
+  const all = [...DATA.recent_disposals].sort((a, b) => b.date.localeCompare(a.date));
+  let h = '<div style="margin-bottom:8px;font-size:14px;font-weight:700;color:#f85149">近期處置紀錄（最近 5 筆）</div><div class="recent-disp">';
+  h += all.slice(0, 5).map(card).join('') + '</div>';
+  if (all.length > 5) {
+    h += `<details style="margin:-12px 0 20px"><summary style="cursor:pointer;font-size:12px;color:#8b949e">較早的處置紀錄（${all.length - 5} 筆，點開看）</summary>` +
+         `<div class="recent-disp" style="margin-top:8px">${all.slice(5).map(card).join('')}</div></details>`;
+  }
+  document.getElementById('recentDisp').innerHTML = h;
+}
+renderRecentDisp();
+
+// ESB-5：抓到率／誤報率依資料計算（以前是寫死的「召回率 100%」）
+setTimeout(function renderAccuracy() {   // 回測要跑全部營業日，延後到頁面畫完再算
+  const el = document.getElementById('accBadge');
+  if (!el) return;
+  let r = null;
+  try { r = esbBacktest(); } catch (e) { console.error(e); }
+  if (!r || !r.disposals) { el.style.display = 'none'; return; }
+  const pct = (a, b) => b ? (a / b * 100).toFixed(1) + '%' : '-';
+  el.textContent = `抓到率 ${pct(r.caught, r.disposals)}（${r.caught}/${r.disposals}）・誤報率 ${pct(r.falseLights, r.lights)}（${r.falseLights}/${r.lights}）`;
+  el.title = `期間 ${r.from}～${r.to}。亮燈＝某營業日收盤後達處置標準；當天或下一個營業日有處置公告算抓到，沒有算誤報。`;
+  el.insertAdjacentHTML('afterend', `<span style="font-size:11px;color:#8b949e">${r.from.slice(5)}～${r.to.slice(5)}</span>`);
+}, 50);
 
 let currentSearch = '';
 
-// === 明日處置預測 ===
+// === ESB-3 最上面一句結論 ===
+// 觸發價：本站（stock-dash）有 window.HISTORY（T-3 / T-28 均價）；沒有就用 loadForecast 抓到的收盤價；都沒有就不寫價格
+function esbTrigger(s) {
+  const code = s.code.replace('.0', '');
+  let tm3 = null, tm28 = null;
+  const h = (window.HISTORY || {})[code];
+  if (h && h.tm3) { tm3 = h.tm3; tm28 = h.tm28 || null; }
+  else {
+    try { const f = forecastData.find(r => r.stock === s); if (f && f.d3) { tm3 = f.d3; tm28 = f.d28 || null; } } catch (e) {}
+  }
+  if (!tm3) return null;
+  const useA = s.rA + 1 >= 3, useB = (s.rBn != null ? s.rBn : s.rB) + 1 >= 4;  // 明天被注意就處置：規則A 只算②③，規則B 算②③④
+  const c = [['第二款', tm3 * 1.5], ['第三款', Math.max(tm3 * 1.3, 200)]];
+  if ((useB || !useA) && tm28) c.push(['第四款', tm28 * 2]);
+  c.sort((x, y) => x[1] - y[1]);
+  return { clause: c[0][0], price: c[0][1] };
+}
+function esbWhyClauses(s) { return (s.rA + 1 >= 3) && !((s.rBn != null ? s.rBn : s.rB) + 1 >= 4) ? '第二或第三款' : '第二到第四款任一款'; }
+function esbRemNext(s) { return s.remNext != null ? s.remNext : Math.max(0, s.rem - 1); }
+function renderHeadline() {
+  const el = document.getElementById('esbHeadline');
+  if (!el) return;
+  const asOf = shortD(DATA_ANCHOR);
+  const hot = DATA.stocks.filter(s => s.rem <= 1 && !isDisposingNow(s)).sort((a, b) => a.rem - b.rem);
+  if (!hot.length) {
+    el.innerHTML = `目前沒有差 1 次的股票<span style="font-size:12px;color:#8b949e">（資料日 ${asOf}）</span>`;
+    return;
+  }
+  el.innerHTML = hot.map(s => {
+    const code = s.code.replace('.0', '');
+    const now = s.price > 0 ? `，現在 ${s.price.toFixed(1)}` : '';
+    if (s.rem === 0) return `<div><b>${code} ${s.name}</b> 已達處置標準，等櫃買公告處置${now}</div>`;
+    if (esbRemNext(s) > 0) return `<div><b>${code} ${s.name}</b> 差 1 次，但最早那次注意明天會滑出 6 日視窗，下個交易日被注意仍差 1 次${now}</div>`;
+    const tr = esbTrigger(s);
+    const cond = tr
+      ? `下個交易日均價高於 <b>${tr.price.toFixed(1)}</b>（${tr.clause}）就可能處置${now}`
+      : `下個交易日再被${esbWhyClauses(s)}注意就會處置${now}`;
+    return `<div><b>${code} ${s.name}</b> 差 1 次：${cond}</div>`;
+  }).join('') + `<div style="font-size:12px;color:#8b949e">資料日 ${asOf}；均價是加權平均成交價，觸發價依法規門檻推算，僅供參考</div>`;
+}
+
+// === 明日處置預測（2026-12-26 ESB-3/ESB-4：完整句子；只有處置中才不預測） ===
 // 依據：
 //   規則A：連續3個營業日被②③款注意 → 處置
 //   規則B：最近6個營業日內有4個營業日被②③④款注意 → 處置
-// 明日預測邏輯：
-//   1. 評估明日「若被注意」會不會直接觸發處置
-//   2. 用歷史閾值估算明日收盤價需到多少才會觸發②③④款
+const ESB_PREDICTION_V2 = true;   // stock-dash Worker 看到這個就不再蓋掉 computeTomorrowPrediction
 function computeTomorrowPrediction(s) {
-  if (s.disp || s.price <= 0) return '<span style="color:#8b949e;font-size:11px">-</span>';
-
-  const code = s.code.replace('.0', '');
-  const thresh = THRESHOLDS[code] || {};
-  const triggers = [];
-
-  // 第二款（5日累積漲幅）
-  if (thresh['2'] && thresh['2'].up_min) {
-    const t = thresh['2'].up_min;
-    const rise = t / 5;
-    const price = s.price * (1 + rise / 100);
-    triggers.push(`<div style="font-size:11px;color:#d29922;white-space:nowrap">② ↑${rise.toFixed(1)}% → ${price.toFixed(1)}</div>`);
+  const gray = t => `<span style="color:#8b949e;font-size:11px">${t}</span>`;
+  if (isDisposingNow(s)) return gray('處置中，不預測');
+  if (s.rem === 0) return '<div style="color:#f85149;font-weight:600;font-size:11px">已達處置標準，等櫃買公告</div>';
+  if (s.rem > 2) return gray('還差 3 次以上，下個交易日不會處置');
+  const tr = s.price > 0 ? esbTrigger(s) : null;
+  const priceTxt = tr
+    ? `均價高於 ${tr.price.toFixed(1)}（${tr.clause}）會被注意` + (s.price > 0 ? (tr.price <= s.price ? `，現在 ${s.price.toFixed(1)} 已在門檻之上` : `，要再漲 ${((tr.price / s.price - 1) * 100).toFixed(1)}%`) : '')
+    : '';
+  if (esbRemNext(s) === 0) {
+    return `<div style="color:#d29922;font-size:11px;line-height:1.5;max-width:220px">下個交易日再被${esbWhyClauses(s)}注意就會處置${priceTxt ? '：' + priceTxt : ''}</div>`;
   }
-
-  // 第四款（30日累積漲幅）
-  if (thresh['4'] && thresh['4'].up_min) {
-    const t = thresh['4'].up_min;
-    const rise = t / 30;
-    const price = s.price * (1 + rise / 100);
-    triggers.push(`<div style="font-size:11px;color:#f85149;white-space:nowrap">④ ↑${rise.toFixed(1)}% → ${price.toFixed(1)}</div>`);
-  }
-
-  return triggers.length > 0
-    ? `<div style="line-height:1.6">${triggers.join('')}</div>`
-    : '<span style="color:#8b949e;font-size:11px">-</span>';
+  if (esbRemNext(s) === 1) return `<div style="color:#58a6ff;font-size:11px;line-height:1.5;max-width:220px">下個交易日被注意會變成差 1 次${priceTxt ? '：' + priceTxt : ''}</div>`;
+  return `<div style="color:#58a6ff;font-size:11px;line-height:1.5;max-width:220px">最早那次注意明天會滑出 6 日視窗，下個交易日被注意仍差 ${esbRemNext(s)} 次</div>`;
 }
 
 function renderStocks(filter) {
@@ -441,11 +513,11 @@ function renderStocks(filter) {
       }
 
       // Rule A progress dots（含 tooltip + 條款顏色）
-      const aEntries = s.tl.filter(t => t.a);
-      const recentAEntries = aEntries.slice(-s.rA);
+      const aDaySet = new Set(s._aDays || []);
+      const recentAEntries = s.tl.filter(t => t.a && aDaySet.has(t.d));
       let raDots = '';
       for(let i = 0; i < 3; i++) {
-        if (i < s.rA) {
+        if (i < s.rA && recentAEntries[i]) {
           const entry = recentAEntries[i];
           const relevantConds = entry.c.filter(c => c === '2' || c === '3'); // 規則A只計②③
           const tip = shortD(entry.d) + ': 第' + relevantConds.map(c => condName[c]).join(',') + '款';
@@ -458,11 +530,9 @@ function renderStocks(filter) {
       }
 
       // Rule B progress dots（含 tooltip + 條款顏色）
-      const bEntries = s.tl.filter(t => t.b);
-      const lastBDay = bEntries.length > 0 ? bEntries[bEntries.length-1].d : null;
-      const lastBIdx = lastBDay ? sortedBizDates.indexOf(lastBDay) : -1;
-      const windowDates = lastBIdx >= 0 ? sortedBizDates.slice(Math.max(0, lastBIdx-5), lastBIdx+1) : [];
-      const recentBEntries = bEntries.filter(e => windowDates.includes(e.d));
+      // 2026-12-26：圓點直接用 computeRisk 算出的日期（資料日往回 6 個營業日內）
+      const bDaySet = new Set(s._bDays || []);
+      const recentBEntries = s.tl.filter(t => t.b && bDaySet.has(t.d));
       let rbDots = '';
       for(let i = 0; i < 4; i++) {
         if (i < s.rB && recentBEntries[i]) {
@@ -560,6 +630,7 @@ function renderStocks(filter) {
   });
 
   document.getElementById('stockSections').innerHTML = html;
+  renderHeadline();
 }
 
 let currentFilter = 'all';
@@ -599,7 +670,7 @@ document.addEventListener('keydown', e => {
 
 renderStocks('all');
 
-// === 即時股價爬蟲功能 ===
+// === 更新到最近均價（ESB-6：不是盤中即時價；stock-dash 上由 Worker 代理成最近交易日的加權平均成交價） ===
 async function fetchAllPrices() {
   const btn = document.getElementById('fetchPriceBtn');
   const status = document.getElementById('priceStatus');
@@ -612,6 +683,7 @@ async function fetchAllPrices() {
   const PROXY = url => 'https://corsproxy.io/?' + encodeURIComponent(url);
   let updated = 0;
   let failed = 0;
+  let priceDate = '';
 
   // 逐檔抓取（Yahoo Finance 不支援批次查詢）
   // 用 Promise 並行控制，每次同時抓 5 檔
@@ -627,6 +699,9 @@ async function fetchAllPrices() {
         const resp = await fetch(PROXY(yahooUrl), {signal: AbortSignal.timeout(10000)});
         const json = await resp.json();
         const meta = json.chart?.result?.[0]?.meta;
+        // ESB-6：記下價格日期（stock-dash 的代理會給 lastDate；Yahoo 給 regularMarketTime）
+        const pd = meta && (meta.lastDate || (meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 10) : null));
+        if (pd && pd > priceDate) priceDate = pd;
         if (meta && meta.regularMarketPrice) {
           const price = meta.regularMarketPrice;
           const prevClose = meta.chartPreviousClose || 0;
@@ -655,12 +730,12 @@ async function fetchAllPrices() {
 
   const now = new Date();
   const timeStr = now.getHours().toString().padStart(2,'0') + ':' + now.getMinutes().toString().padStart(2,'0') + ':' + now.getSeconds().toString().padStart(2,'0');
-  status.textContent = `✓ ${timeStr} 更新 ${updated} 檔`;
+  status.textContent = (priceDate ? `✓ 價格日期 ${priceDate.slice(5).replace('-', '/')}（最近交易日均價）` : `✓ ${timeStr}`) + ` 更新 ${updated} 檔`;
   if (failed > 0) status.textContent += ` (${failed} 檔失敗)`;
   status.style.color = failed > 0 ? '#d29922' : '#3fb950';
 
   btn.disabled = false;
-  btn.textContent = '即時更新股價';
+  btn.textContent = '更新到最近均價';
   btn.style.opacity = '1';
 }
 
@@ -765,6 +840,7 @@ async function loadForecast() {
   statusEl.textContent = `✓ ${results.length} 檔已計算`;
   statusEl.style.color = '#3fb950';
   renderForecast();
+  renderHeadline();
 }
 
 function renderForecast() {
