@@ -248,24 +248,28 @@ function areConsecutiveBizDays(d1, d2) { return nextBizYmd(d1) === d2; }
 function bizAnchor(s) { const d = parseYmd(s) || new Date(); d.setHours(0,0,0,0); while (!isBizDay(d)) d.setDate(d.getDate() - 1); return ymd(d); }
 function lastBizDays(anchor, n) { const out = [anchor]; while (out.length < n) out.unshift(prevBizYmd(out[0])); return out; }
 // 以 anchor 那天收盤後的狀態算 rA / rB（只看 anchor 以前的注意紀錄）
+// 每檔的注意日集合只建一次（回測要對每個營業日 × 每檔呼叫；只往 anchor 以前查，不必過濾 anchor 之後）
+function _attSets(s) {
+  if (!s._attSets) {
+    const aSet = new Set(), bSet = new Set();
+    s.tl.forEach(t => { if (t.a) aSet.add(t.d); if (t.b) bSet.add(t.d); });
+    s._attSets = { aSet, bSet };
+  }
+  return s._attSets;
+}
+const _winCache = new Map();
+function _win6(anchor) { let w = _winCache.get(anchor); if (!w) { w = lastBizDays(anchor, 6); _winCache.set(anchor, w); } return w; }
 function computeRisk(s, anchor) {
-  const aSet = new Set(), bSet = new Set();
-  let lastAtt = '';
-  s.tl.forEach(t => {
-    if (t.d > anchor) return;
-    if (t.a) aSet.add(t.d);
-    if (t.b) bSet.add(t.d);
-    if ((t.a || t.b) && t.d > lastAtt) lastAtt = t.d;
-  });
+  const { aSet, bSet } = _attSets(s);
   const aDays = [];
   for (let cur = anchor; aSet.has(cur); cur = prevBizYmd(cur)) aDays.unshift(cur);
-  const bDays = lastBizDays(anchor, 6).filter(d => bSet.has(d));
+  const w6 = _win6(anchor);
+  const bDays = w6.filter(d => bSet.has(d));
   const rA = aDays.length, rB = bDays.length;
   // 明天的 6 日視窗會把今天往回第 6 個營業日擠出去：remNext = 明天再被注意後還差幾次（0 = 明天被注意就處置）
-  const w5 = new Set(lastBizDays(anchor, 5));
-  const rBn = bDays.filter(d => w5.has(d)).length;
+  const rBn = bDays.filter(d => d !== w6[0]).length;
   const remNext = Math.min(Math.max(0, 2 - rA), Math.max(0, 3 - rBn));
-  return { rA, rB, rBn, remNext, rem: Math.min(Math.max(0, 3 - rA), Math.max(0, 4 - rB)), aDays, bDays, lastAtt };
+  return { rA, rB, rBn, remNext, rem: Math.min(Math.max(0, 3 - rA), Math.max(0, 4 - rB)), aDays, bDays };
 }
 // 處置期間迄日（period "115/12/04~115/12/10"；沒有就 null）
 function dispEndDate(d) {
@@ -284,7 +288,7 @@ function isDisposingNow(s, asOf) {
 function esbBacktest() {
   let from = '';
   DATA.stocks.forEach(s => s.tl.forEach(t => { if (!from || t.d < from) from = t.d; }));
-  const to = bizAnchor(DATA.date);
+  const to = bizAnchor(DATA.data_through || DATA.date);
   if (!from || from > to) return null;
   const dispByKey = new Set(DATA.recent_disposals.map(d => d.code + '|' + d.date));
   const litOn = new Set(), open = {};
@@ -303,13 +307,17 @@ function esbBacktest() {
     });
   }
   Object.values(open).forEach(ep => { if (!ep.hit) lights--; });   // 到資料日還亮著、還沒等到公告的不算進分母
-  const disp = DATA.recent_disposals.filter(d => d.date >= from && d.date <= to);
+  // 抓到率分母：資料頭 5 個營業日內的處置，6 日視窗還沒蓋滿（之前的注意紀錄不在資料裡），不可能算得到，不列入
+  let caughtFrom = from;
+  for (let i = 0; i < 5; i++) caughtFrom = nextBizYmd(caughtFrom);
+  const disp = DATA.recent_disposals.filter(d => d.date >= caughtFrom && d.date <= to);
   const nCaught = disp.filter(d => litOn.has(d.code + '|' + d.date) || litOn.has(d.code + '|' + prevBizYmd(d.date))).length;
-  return { from, to, lights, falseLights, disposals: disp.length, caught: nCaught };
+  return { from, caughtFrom, to, lights, falseLights, disposals: disp.length, caught: nCaught };
 }
 // ESB-CORE-END
 
-const DATA_ANCHOR = bizAnchor(DATA.date);
+// 錨點優先用爬蟲寫的 data_through（台北 18:00 前跑就算到前一個營業日），舊資料沒有才用執行日往前找營業日
+const DATA_ANCHOR = bizAnchor(DATA.data_through || DATA.date);
 DATA.stocks.forEach(s => {
   const r = computeRisk(s, DATA_ANCHOR);
   s.rA = r.rA; s.rB = r.rB; s.rem = r.rem; s.rBn = r.rBn; s.remNext = r.remNext;
@@ -369,8 +377,8 @@ setTimeout(function renderAccuracy() {   // 回測要跑全部營業日，延後
   if (!r || !r.disposals) { el.style.display = 'none'; return; }
   const pct = (a, b) => b ? (a / b * 100).toFixed(1) + '%' : '-';
   el.textContent = `抓到率 ${pct(r.caught, r.disposals)}（${r.caught}/${r.disposals}）・誤報率 ${pct(r.falseLights, r.lights)}（${r.falseLights}/${r.lights}）`;
-  el.title = `期間 ${r.from}～${r.to}。亮燈＝某營業日收盤後達處置標準；當天或下一個營業日有處置公告算抓到，沒有算誤報。`;
-  el.insertAdjacentHTML('afterend', `<span style="font-size:11px;color:#8b949e">${r.from.slice(5)}～${r.to.slice(5)}</span>`);
+  el.title = `誤報率期間 ${r.from}～${r.to}；抓到率算 ${r.caughtFrom}～${r.to} 的處置（資料頭 5 個營業日看不到之前的注意紀錄，不列入）。亮燈＝某營業日收盤後達處置標準；當天或前一個營業日已亮燈算抓到；亮燈到熄燈後一個營業日都沒有處置公告算誤報。`;
+  el.insertAdjacentHTML('afterend', `<span style="font-size:11px;color:#8b949e">${r.caughtFrom.slice(5)}～${r.to.slice(5)}</span>`);
 }, 50);
 
 let currentSearch = '';

@@ -222,6 +222,20 @@ def normalize_tl(data):
             s['conds'] = tl[-1]['c']
     return fixed
 
+# 2026-12-27 ESB-2：頁面算 rA/rB 的錨點。DATA.date 是執行日（GHA 是 UTC），白天跑（排程延遲、手動觸發）
+# 當天公告還沒出，拿它當錨點會把所有連續天數歸零。這裡用台北時間：18:00 前算到前一個營業日；
+# 若已抓到更晚的注意公告，以公告日為準。休市日只維護一份：讀頁面裡的 MARKET_HOLIDAYS。
+def data_through(html, attn_latest=''):
+    m = re.search(r'MARKET_HOLIDAYS = new Set\(\[(.*?)\]\)', html, re.S)
+    hol = set(re.findall(r"'(\d{4}-\d{2}-\d{2})'", m.group(1))) if m else set()
+    now_tw = datetime.utcnow() + timedelta(hours=8)
+    d = now_tw.date()
+    if now_tw.hour < 18:
+        d -= timedelta(days=1)
+    while d.weekday() >= 5 or d.strftime('%Y-%m-%d') in hol:
+        d -= timedelta(days=1)
+    return max(d.strftime('%Y/%m/%d'), attn_latest or '')
+
 def merge_into_html(attn, disp):
     """合併資料進 HTML"""
     with open(HTML_FILE, 'r', encoding='utf-8') as f:
@@ -245,6 +259,7 @@ def merge_into_html(attn, disp):
     new_tl = 0
     new_stocks = 0
     added_codes = set()
+    attn_latest = ''
     this_year = datetime.now().year
     for rec in attn:
         code_dot = rec['code'] + '.0'
@@ -253,6 +268,7 @@ def merge_into_html(attn, disp):
         has_23 = any(c in rec['clauses'] for c in ['2', '3'])
         has_234 = any(c in rec['clauses'] for c in ['2', '3', '4'])
         full = f"{yr}/{mmdd}"
+        attn_latest = max(attn_latest, full)
         tl_entry = {'d': full, 'c': rec['clauses'], 'a': has_23, 'b': has_234}
 
         stock = next((s for s in data['stocks'] if s['code'] == code_dot), None)
@@ -298,6 +314,7 @@ def merge_into_html(attn, disp):
         print(f"  處置期間補上/更新 {new_period} 筆")
 
     data['date'] = datetime.now().strftime('%Y/%m/%d')
+    data['data_through'] = data_through(html, attn_latest)
     data['total_stocks'] = len(data['stocks'])
 
     data_json = json.dumps(data, ensure_ascii=False)
