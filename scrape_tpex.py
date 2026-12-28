@@ -236,6 +236,18 @@ def data_through(html, attn_latest=''):
         d -= timedelta(days=1)
     return max(d.strftime('%Y/%m/%d'), attn_latest or '')
 
+# 2026-12-28 ESB-8/SHELL-2：n30 以前是「時間軸全部筆數」（從 3 月累積），名稱卻叫 30 日。
+# 改成真的只算資料日（data_through）往回 30 個日曆日內的注意次數；merge 每次都重算，舊值會被蓋掉。
+def recount_n30(data):
+    try:
+        anchor = datetime.strptime(data.get('data_through') or data.get('date') or '', '%Y/%m/%d')
+    except ValueError:
+        anchor = datetime.now()
+    since = (anchor - timedelta(days=30)).strftime('%Y/%m/%d')
+    upto = anchor.strftime('%Y/%m/%d')
+    for s in data['stocks']:
+        s['n30'] = sum(1 for t in s['tl'] if since < t['d'] <= upto)
+
 def merge_into_html(attn, disp):
     """合併資料進 HTML"""
     with open(HTML_FILE, 'r', encoding='utf-8') as f:
@@ -315,6 +327,7 @@ def merge_into_html(attn, disp):
 
     data['date'] = datetime.now().strftime('%Y/%m/%d')
     data['data_through'] = data_through(html, attn_latest)
+    recount_n30(data)
     data['total_stocks'] = len(data['stocks'])
 
     data_json = json.dumps(data, ensure_ascii=False)
