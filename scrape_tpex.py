@@ -248,6 +248,133 @@ def recount_n30(data):
     for s in data['stocks']:
         s['n30'] = sum(1 for t in s['tl'] if since < t['d'] <= upto)
 
+# 2026-12-28 ESB-9：價格、明日觸發預測的基準價、產業都在爬蟲這班先算好寫進 DATA，
+# 頁面打開直接讀（以前每次打開都逐檔抓 220 檔，約 10 秒）。頁面的「更新到最近均價」按鈕仍可手動重抓。
+# 價格口徑跟 stock-dash Worker getVwapSeries 一樣：FinMind TaiwanStockPrice 的 Trading_money / Trading_Volume（加權平均成交價）。
+# FinMind 不帶 token 每小時有次數上限，失敗的檔保留上一次的值（各檔自帶 pxDate），再用櫃買 OpenAPI 當日均價補洞。
+FM_URL = 'https://api.finmindtrade.com/api/v4/data'
+TPEX_ESB_LATEST = 'https://www.tpex.org.tw/openapi/v1/tpex_esb_latest_statistics'
+ESB_LIST_URL = 'https://ianlife4.github.io/aurora/ipo-radar/esb.json'
+UA = {'User-Agent': 'Mozilla/5.0 (esb-warning daily job)', 'Accept': 'application/json'}
+
+def _get_json(url, timeout=30):
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+def _fm_vwap_series(code, start, end):
+    """回 [(YYYY-MM-DD, vwap)]，照日期排；查不到回 None。FinMind 擋（402/403）時丟例外。"""
+    j = _get_json(f'{FM_URL}?dataset=TaiwanStockPrice&data_id={code}&start_date={start}&end_date={end}')
+    if j.get('status') not in (200, None):
+        raise RuntimeError(f"FinMind {j.get('status')} {j.get('msg')}")
+    rows = sorted((x for x in j.get('data') or [] if (x.get('Trading_Volume') or 0) > 0 and (x.get('Trading_money') or 0) > 0),
+                  key=lambda x: x['date'])
+    return [(x['date'], round(x['Trading_money'] / x['Trading_Volume'], 2)) for x in rows] or None
+
+def _roc_to_iso(s):
+    s = str(s or '').strip()
+    if len(s) == 7 and s.isdigit():
+        return f"{int(s[:3]) + 1911}-{s[3:5]}-{s[5:]}"
+    return ''
+
+def enrich_industry(data):
+    """產業「未分類」：先用 FinMind TaiwanStockInfo（一次全市場），沒有再用 aurora 掛牌雷達的興櫃公司清單 esb.json。"""
+    todo = [s for s in data['stocks'] if not s.get('ind') or s.get('ind') == '未分類']
+    if not todo:
+        return
+    fm, esb = {}, {}
+    try:
+        for x in _get_json(f'{FM_URL}?dataset=TaiwanStockInfo').get('data') or []:
+            cat = (x.get('industry_category') or '').strip()
+            if cat and cat not in ('其他', 'None') and x['stock_id'] not in fm:
+                fm[x['stock_id']] = cat
+    except Exception as e:
+        print(f"  FinMind 產業別失敗: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        for r in _get_json(ESB_LIST_URL).get('rows') or []:
+            if r.get('ind'):
+                esb[str(r['code'])] = r['ind']
+    except Exception as e:
+        print(f"  esb.json 產業別失敗: {type(e).__name__}: {str(e)[:120]}")
+    n = 0
+    for s in todo:
+        code = s['code'].replace('.0', '')
+        ind = fm.get(code) or esb.get(code)
+        if ind:
+            s['ind'] = ind
+            n += 1
+    print(f"  產業補上 {n}/{len(todo)} 檔（FinMind {len(fm)}、esb.json {len(esb)} 筆對照）")
+
+def enrich_prices(data, workers=4):
+    """每檔寫 px（最近均價）、pxPrev（前一交易日均價）、pxD3／pxD28（明日觸發預測用的 3／28 個交易日前均價）、pxDate。"""
+    from concurrent.futures import ThreadPoolExecutor
+    end = datetime.now() + timedelta(days=1)
+    start = (end - timedelta(days=130)).strftime('%Y-%m-%d')
+    end = end.strftime('%Y-%m-%d')
+    codes = [s['code'].replace('.0', '') for s in data['stocks']]
+    series, errs, blocked = {}, [], []
+
+    def one(code):
+        if blocked:   # FinMind 回 402/403（次數用完、IP 被擋）就不再打，免得越打封越久
+            return code, None
+        try:
+            return code, _fm_vwap_series(code, start, end)
+        except Exception as e:
+            errs.append(f"{code}:{type(e).__name__}:{str(e)[:60]}")
+            if getattr(e, 'code', None) in (402, 403) or ' 402 ' in str(e) or ' 403 ' in str(e):
+                blocked.append(code)
+            return code, None
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for code, ser in ex.map(one, codes):
+            if ser:
+                series[code] = ser
+    print(f"  FinMind 均價 {len(series)}/{len(codes)} 檔" + (f"，失敗 {len(errs)}（例：{errs[0]}）" if errs else ''))
+
+    # 櫃買 OpenAPI 一次給全部興櫃的當日均價：FinMind 還沒有今天、或整檔抓不到時補上
+    latest = {}
+    try:
+        for x in _get_json(TPEX_ESB_LATEST):
+            d, avg = _roc_to_iso(x.get('Date')), x.get('Average')
+            try:
+                avg = float(avg)
+            except (TypeError, ValueError):
+                continue
+            try:
+                prev = float(x.get('PreviousAveragePrice'))
+            except (TypeError, ValueError):
+                prev = None
+            if d and avg > 0:
+                latest[x.get('SecuritiesCompanyCode')] = (d, avg, prev)
+    except Exception as e:
+        print(f"  櫃買當日均價失敗: {type(e).__name__}: {str(e)[:120]}")
+
+    n_ok = 0
+    for s in data['stocks']:
+        code = s['code'].replace('.0', '')
+        ser = list(series.get(code) or [])
+        lt = latest.get(code)
+        # 只有 FinMind 最後一天剛好是櫃買的「前一交易日」才接（前一日均價對得上），落後兩天以上就不接，免得 d3 錯位
+        if ser and lt and lt[0] > ser[-1][0] and lt[2] and abs(lt[2] - ser[-1][1]) <= max(0.02, lt[2] * 0.005):
+            ser.append(lt[:2])
+        if len(ser) >= 2:
+            vals = [v for _, v in ser]
+            s['px'], s['pxPrev'], s['pxDate'] = vals[-1], vals[-2], ser[-1][0]
+            s['pxD3'] = vals[-4] if len(vals) >= 4 else None
+            s['pxD28'] = vals[-29] if len(vals) >= 29 else None
+            n_ok += 1
+        elif lt and lt[0] > (s.get('pxDate') or ''):
+            # 只有櫃買當日均價：價格更新，前一日均價／預測基準沒辦法算就拿掉，免得跟新價格日期對不上
+            s['px'], s['pxDate'] = lt[1], lt[0]
+            s['pxPrev'] = lt[2]
+            s['pxD3'] = s['pxD28'] = None
+            n_ok += 1
+        # 都沒有：保留上一次的 px 系列（自帶 pxDate，頁面照實顯示日期）
+    dates = sorted({s['pxDate'] for s in data['stocks'] if s.get('pxDate')})
+    if dates:
+        data['price_date'] = dates[-1]
+    print(f"  預先算好價格 {n_ok}/{len(codes)} 檔，價格日期 {data.get('price_date')}")
+
 def merge_into_html(attn, disp):
     """合併資料進 HTML"""
     with open(HTML_FILE, 'r', encoding='utf-8') as f:
@@ -329,6 +456,13 @@ def merge_into_html(attn, disp):
     data['data_through'] = data_through(html, attn_latest)
     recount_n30(data)
     data['total_stocks'] = len(data['stocks'])
+
+    # ESB-9：價格／預測基準／產業。任何一段失敗都不能擋住注意、處置資料的更新
+    for step in (enrich_industry, enrich_prices):
+        try:
+            step(data)
+        except Exception as e:
+            print(f"::warning::{step.__name__} 失敗，本次沿用舊值: {type(e).__name__}: {str(e)[:160]}")
 
     data_json = json.dumps(data, ensure_ascii=False)
     html = re.sub(r'const DATA = \{.*?\};', f'const DATA = {data_json};', html, count=1, flags=re.DOTALL)

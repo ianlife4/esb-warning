@@ -113,7 +113,7 @@ button,.filter-btn,.risk-badge{white-space:nowrap}
       <p>依據「興櫃股票公布或通知注意交易資訊暨處置作業要點」第四條建立 | 資料更新：<span id="updateDate"></span></p>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <button id="fetchPriceBtn" onclick="fetchAllPrices()" title="價格是最近一個交易日的加權平均成交價，不是盤中即時價" style="padding:8px 18px;border-radius:8px;border:1px solid #58a6ff;background:#58a6ff22;color:#58a6ff;cursor:pointer;font-size:13px;font-weight:700;transition:all 0.2s">更新到最近均價</button>
+      <button id="fetchPriceBtn" onclick="manualRefresh()" title="價格是最近一個交易日的加權平均成交價，不是盤中即時價；每天爬蟲跑完已先算好，按這裡會逐檔重抓（約 10 秒）" style="padding:8px 18px;border-radius:8px;border:1px solid #58a6ff;background:#58a6ff22;color:#58a6ff;cursor:pointer;font-size:13px;font-weight:700;transition:all 0.2s">更新到最近均價</button>
       <span id="priceStatus" style="font-size:12px;color:#8b949e"></span>
       <span class="accuracy-badge" id="accBadge" title="">歷史驗證計算中…</span>
     </div>
@@ -425,7 +425,9 @@ function esbTrigger(s) {
   const code = s.code.replace('.0', '');
   let tm3 = null, tm28 = null;
   const h = (window.HISTORY || {})[code];
-  if (h && h.tm3) { tm3 = h.tm3; tm28 = h.tm28 || null; }
+  // ESB-9：每日爬蟲算好的基準（跟現價 px 同一天為準）優先，避免 Worker 歷史少一天時基準和現價錯開
+  if (s.pxD3 > 0 && s.price === s.px) { tm3 = s.pxD3; tm28 = s.pxD28 || null; }
+  else if (h && h.tm3) { tm3 = h.tm3; tm28 = h.tm28 || null; }
   else {
     try { const f = forecastData.find(r => r.stock === s); if (f && f.d3) { tm3 = f.d3; tm28 = f.d28 || null; } } catch (e) {}
   }
@@ -843,8 +845,56 @@ renderStocks = function(filter) {
   });
 };
 
-// 頁面載入自動抓一次
-fetchAllPrices();
+// === ESB-9：每天爬蟲（scrape_tpex.py enrich_prices）已把均價與預測基準算好寫進 DATA，打開直接用 ===
+// 各檔 px／pxPrev／pxD3／pxD28／pxDate；不到一半的檔有預先算好的價格（舊資料、FinMind 被擋）才退回逐檔抓。
+const PREBUILT = DATA.stocks.filter(s => s.px > 0);
+function applyPrebuiltPrices() {
+  PREBUILT.forEach(s => {
+    s.price = s.px;
+    s.prevClose = s.pxPrev || 0;
+    s.priceChange = s.pxPrev > 0 ? ((s.px - s.pxPrev) / s.pxPrev * 100).toFixed(2) : null;
+  });
+  const status = document.getElementById('priceStatus');
+  const pd = DATA.price_date || '';
+  const stale = pd ? PREBUILT.filter(s => s.pxDate !== pd).length : 0;
+  status.textContent = (pd ? `價格日期 ${pd.slice(5).replace('-', '/')}（最近交易日均價，每日爬蟲先算好）` : '已載入預先算好的價格') +
+    ` ${PREBUILT.length} 檔` + (stale ? `，其中 ${stale} 檔日期較舊` : '');
+  status.style.color = stale ? '#d29922' : '#8b949e';
+}
+function forecastRow(s, today, d3, d28) {
+  const trigger2 = d3 ? d3 * (1 + TRIGGER_THRESHOLDS.clause2) : null;
+  const trigger3_gain = d3 ? d3 * (1 + TRIGGER_THRESHOLDS.clause3_pct) : null;
+  const trigger3 = trigger3_gain ? Math.max(trigger3_gain, TRIGGER_THRESHOLDS.clause3_price) : null;
+  const trigger4 = d28 ? d28 * (1 + TRIGGER_THRESHOLDS.clause4) : null;
+  return {
+    stock: s, today, d3, d28,
+    trigger2, trigger3, trigger4,
+    gain2_pct: trigger2 ? (trigger2/today - 1) * 100 : null,
+    gain3_pct: trigger3 ? (trigger3/today - 1) * 100 : null,
+    gain4_pct: trigger4 ? (trigger4/today - 1) * 100 : null,
+  };
+}
+let refreshing = false;
+async function manualRefresh() {
+  if (refreshing) return;   // fetchAllPrices 結束就解鎖按鈕，loadForecast 還在跑時不要再開一輪
+  refreshing = true;
+  const btn = document.getElementById('fetchPriceBtn');
+  try {
+    await fetchAllPrices();
+    btn.disabled = true; btn.style.opacity = '0.5';
+    await loadForecast();
+  } finally {
+    refreshing = false;
+    btn.disabled = false; btn.style.opacity = '1';
+  }
+}
+const USE_PREBUILT = PREBUILT.length >= DATA.stocks.length / 2;
+if (USE_PREBUILT) {
+  applyPrebuiltPrices();
+  renderStocks(getCurrentFilter());
+} else {
+  fetchAllPrices();   // 頁面載入自動抓一次（沒有預先算好的價格時）
+}
 
 // ============= 🔮 明日處置觸發預測 =============
 // 興櫃處置條款門檻（從歷史實際觸發記錄推導）
@@ -889,18 +939,7 @@ async function loadForecast() {
         const d3 = closes.length >= 4 ? closes[closes.length - 4] : null;
         const d28 = closes.length >= 29 ? closes[closes.length - 29] : null;
 
-        const trigger2 = d3 ? d3 * (1 + TRIGGER_THRESHOLDS.clause2) : null;
-        const trigger3_gain = d3 ? d3 * (1 + TRIGGER_THRESHOLDS.clause3_pct) : null;
-        const trigger3 = trigger3_gain ? Math.max(trigger3_gain, TRIGGER_THRESHOLDS.clause3_price) : null;
-        const trigger4 = d28 ? d28 * (1 + TRIGGER_THRESHOLDS.clause4) : null;
-
-        results.push({
-          stock: s, today, d3, d28,
-          trigger2, trigger3, trigger4,
-          gain2_pct: trigger2 ? (trigger2/today - 1) * 100 : null,
-          gain3_pct: trigger3 ? (trigger3/today - 1) * 100 : null,
-          gain4_pct: trigger4 ? (trigger4/today - 1) * 100 : null,
-        });
+        results.push(forecastRow(s, today, d3, d28));
       } catch (e) {}
       done++;
       statusEl.textContent = `抓歷史價 ${done}/${stocks.length}...`;
@@ -908,8 +947,10 @@ async function loadForecast() {
     if (i + concurrency < stocks.length) await new Promise(r => setTimeout(r, 250));
   }
 
-  forecastData = results;
-  statusEl.textContent = `✓ ${results.length} 檔已計算`;
+  // ESB-9：手動重抓失敗的檔（例如 GitHub Pages 上 corsproxy 被擋）保留預先算好的那筆，不要把預測清空
+  const fresh = new Set(results.map(r => r.stock));
+  forecastData = results.concat(forecastData.filter(r => !fresh.has(r.stock)));
+  statusEl.textContent = `✓ ${forecastData.length} 檔已計算` + (results.length < forecastData.length ? `（重抓到 ${results.length} 檔，其餘沿用每日算好的）` : '');
   statusEl.style.color = '#3fb950';
   renderForecast();
   renderStocks(getCurrentFilter());   // ESB-10：手機卡片的觸發價要等這批基準價（renderStocks 會順便更新頂端結論）
@@ -1012,8 +1053,20 @@ function renderForecast() {
   contentEl.innerHTML = html;
 }
 
-// 頁面載入後 3 秒開始抓歷史價（讓即時股價先抓完）
-setTimeout(loadForecast, 3000);
+// ESB-9：有預先算好的基準價就直接算預測；沒有才在載入後 3 秒逐檔抓歷史價（讓股價先抓完）
+// 預測基準（pxD3）不到一半（FinMind 那天被擋、只有櫃買當日均價）就照舊逐檔抓
+if (USE_PREBUILT && PREBUILT.filter(s => s.pxD3 > 0).length >= DATA.stocks.length / 2) {
+  forecastData = PREBUILT.filter(s => s.pxD3 > 0).map(s => forecastRow(s, s.px, s.pxD3, s.pxD28 || null));
+  const fs = document.getElementById('forecastStatus');
+  if (fs) {
+    fs.textContent = `✓ ${forecastData.length} 檔已計算（${(DATA.price_date || '').slice(5).replace('-', '/')} 均價）`;
+    fs.style.color = '#3fb950';
+  }
+  renderForecast();
+  renderStocks(getCurrentFilter());
+} else {
+  setTimeout(loadForecast, 3000);
+}
 </script>
 </body>
 </html>
