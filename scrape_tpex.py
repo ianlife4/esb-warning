@@ -264,7 +264,7 @@ def _get_json(url, timeout=30):
 
 def _fm_vwap_series(code, start, end):
     """回 [(YYYY-MM-DD, vwap)]，照日期排；查不到回 None。FinMind 擋（402/403）時丟例外。"""
-    j = _get_json(f'{FM_URL}?dataset=TaiwanStockPrice&data_id={code}&start_date={start}&end_date={end}')
+    j = _get_json(f'{FM_URL}?dataset=TaiwanStockPrice&data_id={code}&start_date={start}&end_date={end}', timeout=10)
     if j.get('status') not in (200, None):
         raise RuntimeError(f"FinMind {j.get('status')} {j.get('msg')}")
     rows = sorted((x for x in j.get('data') or [] if (x.get('Trading_Volume') or 0) > 0 and (x.get('Trading_money') or 0) > 0),
@@ -313,15 +313,19 @@ def enrich_prices(data, workers=4):
     end = end.strftime('%Y-%m-%d')
     codes = [s['code'].replace('.0', '') for s in data['stocks']]
     series, errs, blocked = {}, [], []
+    import time as _time
+    deadline = _time.monotonic() + 300   # 2026-12-29 審查：FinMind 卡住時整段最多 5 分鐘，不能拖到 workflow 30 分逾時（HTML 會沒寫）
 
     def one(code):
-        if blocked:   # FinMind 回 402/403（次數用完、IP 被擋）就不再打，免得越打封越久
+        if blocked or _time.monotonic() > deadline:   # FinMind 回 402/403（次數用完、IP 被擋）或超過總期限就不再打
             return code, None
         try:
             return code, _fm_vwap_series(code, start, end)
         except Exception as e:
             errs.append(f"{code}:{type(e).__name__}:{str(e)[:60]}")
             if getattr(e, 'code', None) in (402, 403) or ' 402 ' in str(e) or ' 403 ' in str(e):
+                blocked.append(code)
+            elif len(errs) >= 15 and not series:   # 一開始就連續失敗（逾時／5xx）→ 當成被擋
                 blocked.append(code)
             return code, None
 
@@ -362,6 +366,10 @@ def enrich_prices(data, workers=4):
             s['px'], s['pxPrev'], s['pxDate'] = vals[-1], vals[-2], ser[-1][0]
             s['pxD3'] = vals[-4] if len(vals) >= 4 else None
             s['pxD28'] = vals[-29] if len(vals) >= 29 else None
+            if lt and lt[0] > ser[-1][0]:
+                # 櫃買有更新的均價但接不上（FinMind 落後兩天以上）→ 顯示較新的價格，預測基準拿掉（避免錯一天）
+                s['px'], s['pxDate'], s['pxPrev'] = lt[1], lt[0], lt[2]
+                s['pxD3'] = s['pxD28'] = None
             n_ok += 1
         elif lt and lt[0] > (s.get('pxDate') or ''):
             # 只有櫃買當日均價：價格更新，前一日均價／預測基準沒辦法算就拿掉，免得跟新價格日期對不上
@@ -370,10 +378,25 @@ def enrich_prices(data, workers=4):
             s['pxD3'] = s['pxD28'] = None
             n_ok += 1
         # 都沒有：保留上一次的 px 系列（自帶 pxDate，頁面照實顯示日期）
+    align_px_base(data)
     dates = sorted({s['pxDate'] for s in data['stocks'] if s.get('pxDate')})
     if dates:
         data['price_date'] = dates[-1]
     print(f"  預先算好價格 {n_ok}/{len(codes)} 檔，價格日期 {data.get('price_date')}")
+
+def align_px_base(data):
+    """2026-12-29 審查：預測基準（pxD3/pxD28）只在價格日期＝資料日（data_through）時才留著。
+    否則「下個交易日」的觸發價會用錯一天的基準（例如 FinMind 只到前一日、或這次抓價整段失敗留著昨天的值）。
+    頁面在預測基準不足一半時會退回逐檔即時抓，所以拿掉只會變慢、不會算錯。"""
+    anchor = (data.get('data_through') or '').replace('/', '-')
+    n = 0
+    for s in data.get('stocks', []):
+        if s.get('pxD3') is not None or s.get('pxD28') is not None:
+            if not anchor or (s.get('pxDate') or '') != anchor:
+                s['pxD3'] = s['pxD28'] = None
+                n += 1
+    if n:
+        print(f"  價格日期不是資料日 {anchor}，拿掉 {n} 檔的預測基準")
 
 def merge_into_html(attn, disp):
     """合併資料進 HTML"""
@@ -458,7 +481,7 @@ def merge_into_html(attn, disp):
     data['total_stocks'] = len(data['stocks'])
 
     # ESB-9：價格／預測基準／產業。任何一段失敗都不能擋住注意、處置資料的更新
-    for step in (enrich_industry, enrich_prices):
+    for step in (enrich_industry, enrich_prices, align_px_base):
         try:
             step(data)
         except Exception as e:

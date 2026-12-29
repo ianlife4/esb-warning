@@ -775,6 +775,8 @@ async function fetchAllPrices() {
         const meta = json.chart?.result?.[0]?.meta;
         // ESB-6：記下價格日期（stock-dash 的代理會給 lastDate；Yahoo 給 regularMarketTime）
         const pd = meta && (meta.lastDate || (meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 10) : null));
+        // 2026-12-29 審查：抓回來的價格比預先算好的（pxDate）舊就不覆寫（晚上 Worker 只有 FinMind 前一日價）
+        if (pd && stock.pxDate && pd < stock.pxDate && stock.px) { updated++; if (stock.pxDate > priceDate) priceDate = stock.pxDate; return; }
         if (pd && pd > priceDate) priceDate = pd;
         if (meta && meta.regularMarketPrice) {
           const price = meta.regularMarketPrice;
