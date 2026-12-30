@@ -831,7 +831,8 @@ const origRender = renderStocks;
 renderStocks = function(filter) {
   origRender(filter);
   // 在渲染後，替換有漲跌幅的股票價格顯示
-  document.querySelectorAll('.stock-table tbody tr, .stock-table tr').forEach(tr => {
+  // 只套主表（第 4 格是收盤價）；預測表第 4 格是「3日前」、歷史表是「累計注意」，不能蓋（Duet 12-30）
+  document.querySelectorAll('.stock-sections-table .stock-table tr').forEach(tr => {
     const cells = tr.querySelectorAll('td');
     if (cells.length < 4) return;
     const nameCell = cells[1];
