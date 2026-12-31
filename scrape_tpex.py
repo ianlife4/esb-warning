@@ -305,8 +305,16 @@ def enrich_industry(data):
             n += 1
     print(f"  產業補上 {n}/{len(todo)} 檔（FinMind {len(fm)}、esb.json {len(esb)} 筆對照）")
 
+def sum4(vals):
+    """2026-12-31 Duet：第二、三款的「5 日漲跌幅」是最近 5 個營業日每日均價漲跌幅（%）相加，不是頭尾相除。
+    回最近 4 日每日漲跌幅合計（%），下個交易日的漲跌幅加上它就是明天的 5 日合計；不足 5 筆均價回 None。
+    回測 2026-07～12 的 45 檔：相加＋「當天同方向」第二款 52/52、第三款 111/111 對上，頭尾相除各漏 17、52 筆。"""
+    if len(vals) < 5:
+        return None
+    return round(sum((vals[k] / vals[k - 1] - 1) * 100 for k in range(-4, 0)), 2)
+
 def enrich_prices(data, workers=4):
-    """每檔寫 px（最近均價）、pxPrev（前一交易日均價）、pxD3／pxD28（明日觸發預測用的 3／28 個交易日前均價）、pxDate。"""
+    """每檔寫 px（最近均價）、pxPrev（前一交易日均價）、pxS4（最近 4 日每日漲跌幅合計，第二三款用）、pxD3／pxD28（3／28 個交易日前均價，第四款用 pxD28）、pxDate。"""
     from concurrent.futures import ThreadPoolExecutor
     end = datetime.now() + timedelta(days=1)
     start = (end - timedelta(days=130)).strftime('%Y-%m-%d')
@@ -366,16 +374,17 @@ def enrich_prices(data, workers=4):
             s['px'], s['pxPrev'], s['pxDate'] = vals[-1], vals[-2], ser[-1][0]
             s['pxD3'] = vals[-4] if len(vals) >= 4 else None
             s['pxD28'] = vals[-29] if len(vals) >= 29 else None
+            s['pxS4'] = sum4(vals)
             if lt and lt[0] > ser[-1][0]:
                 # 櫃買有更新的均價但接不上（FinMind 落後兩天以上）→ 顯示較新的價格，預測基準拿掉（避免錯一天）
                 s['px'], s['pxDate'], s['pxPrev'] = lt[1], lt[0], lt[2]
-                s['pxD3'] = s['pxD28'] = None
+                s['pxD3'] = s['pxD28'] = s['pxS4'] = None
             n_ok += 1
         elif lt and lt[0] > (s.get('pxDate') or ''):
             # 只有櫃買當日均價：價格更新，前一日均價／預測基準沒辦法算就拿掉，免得跟新價格日期對不上
             s['px'], s['pxDate'] = lt[1], lt[0]
             s['pxPrev'] = lt[2]
-            s['pxD3'] = s['pxD28'] = None
+            s['pxD3'] = s['pxD28'] = s['pxS4'] = None
             n_ok += 1
         # 都沒有：保留上一次的 px 系列（自帶 pxDate，頁面照實顯示日期）
     align_px_base(data)
@@ -391,9 +400,9 @@ def align_px_base(data):
     anchor = (data.get('data_through') or '').replace('/', '-')
     n = 0
     for s in data.get('stocks', []):
-        if s.get('pxD3') is not None or s.get('pxD28') is not None:
+        if s.get('pxD3') is not None or s.get('pxD28') is not None or s.get('pxS4') is not None:
             if not anchor or (s.get('pxDate') or '') != anchor:
-                s['pxD3'] = s['pxD28'] = None
+                s['pxD3'] = s['pxD28'] = s['pxS4'] = None
                 n += 1
     if n:
         print(f"  價格日期不是資料日 {anchor}，拿掉 {n} 檔的預測基準")
