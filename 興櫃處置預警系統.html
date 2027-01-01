@@ -1094,6 +1094,25 @@ if (USE_PREBUILT && PREBUILT.filter(s => s.pxS4 != null).length >= DATA.stocks.l
 } else {
   setTimeout(loadForecast, 3000);
 }
+
+// SHELL-5 (2027-01-01 Duet 優化16): 嵌在 stock-dash 裡時，表格／卡片上的代號（.stock-code）點了到個股頁 /stock/代號（開在最外層）。
+//   不改標記（個股頁用隱藏 iframe 讀這頁畫好的區塊），只掛一個委派點擊；直接開 GitHub Pages 照舊純文字。
+(function () {
+  let inDash = false;
+  try { inDash = window.parent !== window && /\/_frame\/warning\//.test(location.pathname); } catch (e) {}
+  if (!inDash) return;
+  const st = document.createElement('style');
+  st.textContent = '.stock-code{cursor:pointer;text-decoration:underline dotted}.stock-code:hover{color:#58a6ff}';
+  document.head.appendChild(st);
+  document.addEventListener('click', ev => {
+    const el = ev.target.closest && ev.target.closest('.stock-code');
+    if (!el) return;
+    const c = (el.textContent || '').trim();
+    if (!/^[0-9]{4,6}[A-Z]?$/.test(c)) return;
+    ev.preventDefault();
+    try { window.top.location.href = '/stock/' + c; } catch (e) { window.open('/stock/' + c, '_top'); }
+  });
+})();
 </script>
 </body>
 </html>
