@@ -156,8 +156,8 @@ button,.filter-btn,.risk-badge{white-space:nowrap}
     <div class="info-box" style="margin-bottom:12px;padding:12px 16px">
       <p style="font-size:12px;color:#8b949e">
         <span class="tag-a">明日觸發門檻（興櫃）</span>：
-        <span style="color:#d29922;font-weight:600">第二款 5日每日漲跌幅相加≥50%（當天同向）</span> ｜
-        <span style="color:#58a6ff;font-weight:600">第三款 5日每日漲跌幅相加≥30% 且 價≥200元</span> ｜
+        <span style="color:#d29922;font-weight:600">第二款 5日每日漲跌幅相加≥50% 或 ≤−50%（當天同向）</span> ｜
+        <span style="color:#58a6ff;font-weight:600">第三款 5日每日漲跌幅相加≥30% 或 ≤−30%，且價≥200元</span> ｜
         <span style="color:#f85149;font-weight:600">第四款 30日漲幅≥100%</span>
         <br><span style="color:#8b949e">「明日處置?」欄位預測：若明日觸發對應條款，是否會推進到處置門檻</span>
       </p>
@@ -428,10 +428,28 @@ function esbTrig23(px, s4) {
   if (!(px > 0) || s4 == null || isNaN(s4)) return null;
   const n2 = Math.max(50 - s4, 0), n3 = Math.max(30 - s4, 0);
   const t3raw = px * (1 + n3 / 100);
+  // 2027-01-02 Duet ESB-7：跌幅那邊同一條（櫃買注意要點第二條：5 日「漲跌」百分比超過門檻；但書一：當天方向要相同；
+  // 但書二：當日均價未滿 10 元不公告）。跌幅觸發價＝今天均價 ×（1＋min(−門檻－前 4 日合計, 0)÷100），均價 ≤ 它就會被注意。
+  // 第三款跌幅還要均價 ≥ 200，觸發價 < 200 就不可能 → null；第四款跌幅要跌超過 100% 不可能，不列。
+  // 回測 2026-03～12（FinMind 均價）：跌幅觸發第二款 16/16、第三款 51/51 前一天都列得出、且觸發日均價 ≤ 觸發價。
+  const m2 = Math.min(-50 - s4, 0), m3 = Math.min(-30 - s4, 0);
+  const d2 = px * (1 + m2 / 100), d3 = px * (1 + m3 / 100);
   return {
     t2: px * (1 + n2 / 100), any2: n2 === 0,
     t3: Math.max(t3raw, 200), any3: n3 === 0 && px >= 200,
+    d2: d2 >= 10 ? d2 : null, anyD2: m2 === 0 && d2 >= 10,
+    d3: d3 >= 200 ? d3 : null, anyD3: m3 === 0 && d3 >= 200,
   };
+}
+// 挑跌幅那邊最先到的觸發價（第二、三款取價高者）；都不可能回 null
+function esbDown(t) {
+  if (!t) return null;
+  const c = [];
+  if (t.d2 != null) c.push(['第二款', t.d2, t.anyD2]);
+  if (t.d3 != null) c.push(['第三款', t.d3, t.anyD3]);
+  if (!c.length) return null;
+  c.sort((x, y) => y[1] - x[1]);   // 價高的先到（跌比較少就觸發）
+  return { clause: c[0][0], price: c[0][1], anyDown: c[0][2] };
 }
 function sum4Of(vals) {   // vals＝依日期排的均價（或收盤），回最近 4 日每日漲跌幅合計（%）
   if (!vals || vals.length < 5) return null;
@@ -456,7 +474,15 @@ function esbTrigger(s) {
   const c = [['第二款', t.t2, t.any2], ['第三款', t.t3, t.any3]];
   if ((useB || !useA) && tm28) c.push(['第四款', tm28 * 2, false]);
   c.sort((x, y) => x[1] - y[1] || (y[2] - x[2]));
-  return { clause: c[0][0], price: c[0][1], anyUp: c[0][2], base: px };
+  return { clause: c[0][0], price: c[0][1], anyUp: c[0][2], base: px, down: esbDown(t) };
+}
+// 跌幅那邊的句子（ESB-7）；long＝預測欄／頂端結論用完整句，否則給手機卡片的短字
+function esbDownPhrase(tr, long) {
+  const d = tr && tr.down;
+  if (!d) return '';
+  if (!long) return d.anyDown ? `或＜${d.price.toFixed(1)}（${d.clause}・下跌就算）` : `或 ≤${d.price.toFixed(1)}（${d.clause}跌幅）`;
+  return d.anyDown ? `；或均價低於今天的 ${d.price.toFixed(1)}（${d.clause}，5 日跌幅已過門檻，下跌就算）`
+                   : `；或均價跌到 ${d.price.toFixed(1)} 以下（${d.clause}跌幅，要跌 ${((1 - d.price / tr.base) * 100).toFixed(1)}%）`;
 }
 function esbWhyClauses(s) { return (s.rA + 1 >= 3) && !((s.rBn != null ? s.rBn : s.rB) + 1 >= 4) ? '第二或第三款' : '第二到第四款任一款'; }
 function esbRemNext(s) { return s.remNext != null ? s.remNext : Math.max(0, s.rem - 1); }
@@ -479,7 +505,7 @@ function renderHeadline() {
       ? (tr.anyUp ? `下個交易日均價只要高於今天的 <b>${tr.price.toFixed(1)}</b>（${tr.clause}，5 日合計已過門檻）就可能處置${now}`
                   : `下個交易日均價高於 <b>${tr.price.toFixed(1)}</b>（${tr.clause}）就可能處置${now}`)
       : `下個交易日再被${esbWhyClauses(s)}注意就會處置${now}`;
-    return `<div><b>${code} ${s.name}</b> 差 1 次：${cond}</div>`;
+    return `<div><b>${code} ${s.name}</b> 差 1 次：${cond}${tr ? esbDownPhrase(tr, true) : ''}</div>`;
   }).join('') + `<div style="font-size:12px;color:#8b949e">資料日 ${asOf}；均價是加權平均成交價，觸發價依法規門檻推算，僅供參考</div>`;
 }
 
@@ -496,7 +522,7 @@ function computeTomorrowPrediction(s) {
   const tr = s.price > 0 ? esbTrigger(s) : null;
   const priceTxt = tr
     ? (tr.anyUp ? `均價只要高於 ${tr.price.toFixed(1)}（${tr.clause}，5 日合計已過門檻，上漲就算）會被注意`
-                : `均價高於 ${tr.price.toFixed(1)}（${tr.clause}）會被注意` + (s.price > 0 ? (tr.price <= s.price ? `，現在 ${s.price.toFixed(1)} 已在門檻之上` : `，要再漲 ${((tr.price / s.price - 1) * 100).toFixed(1)}%`) : ''))
+                : `均價高於 ${tr.price.toFixed(1)}（${tr.clause}）會被注意` + (s.price > 0 ? (tr.price <= s.price ? `，現在 ${s.price.toFixed(1)} 已在門檻之上` : `，要再漲 ${((tr.price / s.price - 1) * 100).toFixed(1)}%`) : '')) + esbDownPhrase(tr, true)
     : '';
   if (esbRemNext(s) === 0) {
     return `<div style="color:#d29922;font-size:11px;line-height:1.5;max-width:220px">下個交易日再被${esbWhyClauses(s)}注意就會處置${priceTxt ? '：' + priceTxt : ''}</div>`;
@@ -515,7 +541,7 @@ function mobileCard(s) {
   else badge = '<span class="risk-badge badge-safe">差3次+</span>';
   let trig = '觸發價 -';
   if (isDisposingNow(s)) trig = '處置中';
-  else if (s.rem <= 2) { const tr = s.price > 0 ? esbTrigger(s) : null; if (tr) trig = `觸發價 <b>${tr.anyUp ? '＞' : ''}${tr.price.toFixed(1)}</b><br>${tr.clause}${tr.anyUp ? '・上漲就算' : ''}`; }
+  else if (s.rem <= 2) { const tr = s.price > 0 ? esbTrigger(s) : null; if (tr) trig = `觸發價 <b>${tr.anyUp ? '＞' : ''}${tr.price.toFixed(1)}</b><br>${tr.clause}${tr.anyUp ? '・上漲就算' : ''}` + (tr.down ? `<br><span style="color:#3fb950">${esbDownPhrase(tr, false)}</span>` : ''); }
   return `<div class="m-card"><div class="m-id"><span class="stock-code">${code}</span><div class="m-name">${s.name}</div></div>${badge}<div class="m-trig">${trig}</div></div>`;
 }
 
@@ -894,6 +920,7 @@ function forecastRow(s, today, s4, d28) {
   return {
     stock: s, today, s4, d28,
     trigger2, trigger3, trigger4, any2: t ? t.any2 : false, any3: t ? t.any3 : false,
+    down2: t ? t.d2 : null, down3: t ? t.d3 : null, anyD2: t ? t.anyD2 : false, anyD3: t ? t.anyD3 : false,   // ESB-7 跌幅觸發價
     gain2_pct: trigger2 ? (trigger2/today - 1) * 100 : null,
     gain3_pct: trigger3 ? (trigger3/today - 1) * 100 : null,
     gain4_pct: trigger4 ? (trigger4/today - 1) * 100 : null,
@@ -1010,8 +1037,8 @@ function renderForecast() {
   let html = `<div class="tbl-wrap"><table class="stock-table"><tr>
     <th>代號</th><th style="text-align:left">名稱</th><th>現價</th>
     <th>前4日<br>漲跌合計</th><th>28日前<br>(30日錨點)</th>
-    <th><span style="color:#d29922;font-weight:700">第二款觸發價</span><br>5日漲幅相加≥50%</th>
-    <th><span style="color:#58a6ff;font-weight:700">第三款觸發價</span><br>5日相加≥30% 且≥200元</th>
+    <th><span style="color:#d29922;font-weight:700">第二款觸發價</span><br>5日漲跌相加 ±50%</th>
+    <th><span style="color:#58a6ff;font-weight:700">第三款觸發價</span><br>5日相加 ±30% 且≥200元</th>
     <th><span style="color:#f85149;font-weight:700">第四款觸發價</span><br>30日漲≥100%</th>
     <th>現狀</th><th>明日觸發 → 結果</th>
   </tr>`;
@@ -1031,6 +1058,13 @@ function renderForecast() {
       const icon = reached ? ' ⚡' : (nearMiss ? ' 🔥' : '');
       return `<div style="font-weight:600;color:${color}">${triggerPrice.toFixed(1)}</div>
               <div style="font-size:10px;color:${pctColor}">需${sign}${gainPct.toFixed(1)}%${icon}</div>`;
+    };
+
+    // ESB-7：跌幅那邊（均價 ≤ 這個價也會被注意）；第三款跌破 200 不可能時 down3＝null 不列
+    const formatDown = (downPrice, anyDown) => {
+      if (downPrice == null || !(r.today > 0)) return '';
+      if (anyDown) return `<div style="font-size:10px;color:#3fb950">或＜${downPrice.toFixed(1)} 下跌就算</div>`;
+      return `<div style="font-size:10px;color:#3fb950">或 ≤${downPrice.toFixed(1)}（跌${((1 - downPrice / r.today) * 100).toFixed(1)}%）</div>`;
     };
 
     let statusBadge = '';
@@ -1068,8 +1102,8 @@ function renderForecast() {
       <td style="font-weight:600">${r.today.toFixed(1)}</td>
       <td style="color:#8b949e">${r.s4 != null ? (r.s4 > 0 ? '+' : '') + r.s4.toFixed(1) + '%' : '-'}</td>
       <td style="color:#8b949e">${r.d28 ? r.d28.toFixed(1) : '-'}</td>
-      <td>${formatTrigger(r.trigger2, r.gain2_pct, '#d29922', r.any2)}</td>
-      <td>${formatTrigger(r.trigger3, r.gain3_pct, '#58a6ff', r.any3)}</td>
+      <td>${formatTrigger(r.trigger2, r.gain2_pct, '#d29922', r.any2)}${formatDown(r.down2, r.anyD2)}</td>
+      <td>${formatTrigger(r.trigger3, r.gain3_pct, '#58a6ff', r.any3)}${formatDown(r.down3, r.anyD3)}</td>
       <td>${formatTrigger(r.trigger4, r.gain4_pct, '#f85149')}</td>
       <td>${statusBadge}</td>
       <td>${forecastHTML}</td>
