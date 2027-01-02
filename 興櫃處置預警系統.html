@@ -441,15 +441,11 @@ function esbTrig23(px, s4) {
     d3: d3 >= 200 ? d3 : null, anyD3: m3 === 0 && d3 >= 200,
   };
 }
-// 挑跌幅那邊最先到的觸發價（第二、三款取價高者）；都不可能回 null
+// 跌幅那邊（ESB-7，2027-01-02 審查後改）：第三款只在 [200, d3] 成立、第二款只在 [10, d2] 成立（均價未滿 10 元不公告），
+// 兩段都要寫出來；d2 ≥ 200 時兩段接在一起＝跌到 d3 以下都算（到 10 元）。都不可能回 null
 function esbDown(t) {
-  if (!t) return null;
-  const c = [];
-  if (t.d2 != null) c.push(['第二款', t.d2, t.anyD2]);
-  if (t.d3 != null) c.push(['第三款', t.d3, t.anyD3]);
-  if (!c.length) return null;
-  c.sort((x, y) => y[1] - x[1]);   // 價高的先到（跌比較少就觸發）
-  return { clause: c[0][0], price: c[0][1], anyDown: c[0][2] };
+  if (!t || (t.d2 == null && t.d3 == null)) return null;
+  return { d2: t.d2, d3: t.d3, anyD2: t.anyD2, anyD3: t.anyD3 };
 }
 function sum4Of(vals) {   // vals＝依日期排的均價（或收盤），回最近 4 日每日漲跌幅合計（%）
   if (!vals || vals.length < 5) return null;
@@ -480,9 +476,28 @@ function esbTrigger(s) {
 function esbDownPhrase(tr, long) {
   const d = tr && tr.down;
   if (!d) return '';
-  if (!long) return d.anyDown ? `或＜${d.price.toFixed(1)}（${d.clause}・下跌就算）` : `或 ≤${d.price.toFixed(1)}（${d.clause}跌幅）`;
-  return d.anyDown ? `；或均價低於今天的 ${d.price.toFixed(1)}（${d.clause}，5 日跌幅已過門檻，下跌就算）`
-                   : `；或均價跌到 ${d.price.toFixed(1)} 以下（${d.clause}跌幅，要跌 ${((1 - d.price / tr.base) * 100).toFixed(1)}%）`;
+  const f = v => v.toFixed(1), base = tr.base;
+  const pct = v => ((1 - v / base) * 100).toFixed(1);
+  const hi3 = d.d3 != null ? (d.anyD3 ? `低於今天的 ${f(d.d3)}` : `${f(d.d3)}`) : '';
+  if (!long) {
+    if (d.d3 != null && d.d2 != null && d.d2 >= 200) return `或≤${f(d.d3)}${d.anyD3 ? '(下跌就算)' : ''}・③②跌`;
+    const p = [];
+    if (d.d3 != null) p.push(`200～${f(d.d3)}${d.anyD3 ? '(下跌就算)' : ''}③`);
+    if (d.d2 != null) p.push(`${d.d3 != null ? '' : '或'}≤${f(d.d2)}${d.anyD2 ? '(下跌就算)' : ''}②${d.d2 < 20 ? '(10元以上)' : ''}`);
+    return (d.d3 != null ? '或' : '') + p.join('、') + '跌';
+  }
+  let txt;
+  if (d.d3 != null && d.d2 != null && d.d2 >= 200) {
+    txt = d.anyD3 ? `或均價只要下跌（低於今天的 ${f(d.d3)}，第三款跌幅已過門檻；跌破 200 元也已過第二款門檻）`
+                  : `或均價跌到 ${f(d.d3)} 以下（第三款跌幅，要跌 ${pct(d.d3)}%；跌破 200 元也已過第二款門檻）`;
+  } else {
+    const p = [];
+    if (d.d3 != null) p.push(`落在 200～${hi3}（第三款跌幅${d.anyD3 ? '，5 日跌幅已過門檻' : `，要跌 ${pct(d.d3)}%`}；跌破 200 元第三款就不算）`);
+    if (d.d2 != null) p.push(d.anyD2 ? `只要下跌（低於今天的 ${f(d.d2)}，第二款 5 日跌幅已過門檻${d.d2 < 20 ? '，均價未滿 10 元不公告' : ''}）`
+                                     : `跌到 ${f(d.d2)} 以下（第二款跌幅，要跌 ${pct(d.d2)}%${d.d2 < 20 ? '，均價未滿 10 元不公告' : ''}）`);
+    txt = '或均價' + p.join('，或');
+  }
+  return '；' + txt;
 }
 function esbWhyClauses(s) { return (s.rA + 1 >= 3) && !((s.rBn != null ? s.rBn : s.rB) + 1 >= 4) ? '第二或第三款' : '第二到第四款任一款'; }
 function esbRemNext(s) { return s.remNext != null ? s.remNext : Math.max(0, s.rem - 1); }
@@ -502,10 +517,10 @@ function renderHeadline() {
     if (esbRemNext(s) > 0) return `<div><b>${code} ${s.name}</b> 差 1 次，但最早那次注意明天會滑出 6 日視窗，下個交易日被注意仍差 1 次${now}</div>`;
     const tr = esbTrigger(s);
     const cond = tr
-      ? (tr.anyUp ? `下個交易日均價只要高於今天的 <b>${tr.price.toFixed(1)}</b>（${tr.clause}，5 日合計已過門檻）就可能處置${now}`
-                  : `下個交易日均價高於 <b>${tr.price.toFixed(1)}</b>（${tr.clause}）就可能處置${now}`)
+      ? (tr.anyUp ? `下個交易日均價只要高於今天的 <b>${tr.price.toFixed(1)}</b>（${tr.clause}，5 日合計已過門檻）` : `下個交易日均價高於 <b>${tr.price.toFixed(1)}</b>（${tr.clause}）`)
+        + esbDownPhrase(tr, true) + `，就可能處置${now}`
       : `下個交易日再被${esbWhyClauses(s)}注意就會處置${now}`;
-    return `<div><b>${code} ${s.name}</b> 差 1 次：${cond}${tr ? esbDownPhrase(tr, true) : ''}</div>`;
+    return `<div><b>${code} ${s.name}</b> 差 1 次：${cond}</div>`;
   }).join('') + `<div style="font-size:12px;color:#8b949e">資料日 ${asOf}；均價是加權平均成交價，觸發價依法規門檻推算，僅供參考</div>`;
 }
 
@@ -1061,10 +1076,12 @@ function renderForecast() {
     };
 
     // ESB-7：跌幅那邊（均價 ≤ 這個價也會被注意）；第三款跌破 200 不可能時 down3＝null 不列
-    const formatDown = (downPrice, anyDown) => {
+    // floor：第三款 200 元（觸發當天均價要 ≥200）、第二款 10 元（未滿不公告，接近時才寫）
+    const formatDown = (downPrice, anyDown, floor) => {
       if (downPrice == null || !(r.today > 0)) return '';
-      if (anyDown) return `<div style="font-size:10px;color:#3fb950">或＜${downPrice.toFixed(1)} 下跌就算</div>`;
-      return `<div style="font-size:10px;color:#3fb950">或 ≤${downPrice.toFixed(1)}（跌${((1 - downPrice / r.today) * 100).toFixed(1)}%）</div>`;
+      const lo = floor >= 200 || downPrice < floor * 2 ? `${floor}～` : '';
+      if (anyDown) return `<div style="font-size:10px;color:#3fb950">或${lo ? ' ' + lo + '＜' : '＜'}${downPrice.toFixed(1)} 下跌就算</div>`;
+      return `<div style="font-size:10px;color:#3fb950">或 ${lo || '≤'}${downPrice.toFixed(1)}（跌${((1 - downPrice / r.today) * 100).toFixed(1)}%）</div>`;
     };
 
     let statusBadge = '';
@@ -1102,8 +1119,8 @@ function renderForecast() {
       <td style="font-weight:600">${r.today.toFixed(1)}</td>
       <td style="color:#8b949e">${r.s4 != null ? (r.s4 > 0 ? '+' : '') + r.s4.toFixed(1) + '%' : '-'}</td>
       <td style="color:#8b949e">${r.d28 ? r.d28.toFixed(1) : '-'}</td>
-      <td>${formatTrigger(r.trigger2, r.gain2_pct, '#d29922', r.any2)}${formatDown(r.down2, r.anyD2)}</td>
-      <td>${formatTrigger(r.trigger3, r.gain3_pct, '#58a6ff', r.any3)}${formatDown(r.down3, r.anyD3)}</td>
+      <td>${formatTrigger(r.trigger2, r.gain2_pct, '#d29922', r.any2)}${formatDown(r.down2, r.anyD2, 10)}</td>
+      <td>${formatTrigger(r.trigger3, r.gain3_pct, '#58a6ff', r.any3)}${formatDown(r.down3, r.anyD3, 200)}</td>
       <td>${formatTrigger(r.trigger4, r.gain4_pct, '#f85149')}</td>
       <td>${statusBadge}</td>
       <td>${forecastHTML}</td>
